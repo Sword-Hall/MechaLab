@@ -44,6 +44,15 @@ pub struct NativeTopologyReview {
     catalog: TopologyCatalog,
 }
 
+/// Editable hole geometry in the existing Pocket sketch's local basis.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BlindCircleEditRow {
+    pub entity_id: Option<Uuid>,
+    pub center_m: [f64; 2],
+    pub diameter_m: f64,
+    pub depth_m: f64,
+}
+
 #[derive(Debug, Error, PartialEq)]
 pub enum NativeTopologyError {
     #[error("feature has no current, provenance-matched native B-rep result")]
@@ -68,7 +77,7 @@ pub enum NativeTopologyError {
         "Follow cap requires a unique positive New Solid end cap on a fixed source plane and outside offset at least 0.01 mm"
     )]
     UnsupportedCap,
-    #[error("Through-hole profile edit refused: {0}")]
+    #[error("Hole profile edit refused: {0}")]
     HoleEdit(String),
     #[error(transparent)]
     Placement(#[from] crate::sketch_placement::SketchPlacementError),
@@ -661,6 +670,262 @@ impl NativeTopologyReview {
             }
         }
         Ok((frame, sketch, feature))
+    }
+
+    /// Resolve the one existing direct terminal circular Pocket attached
+    /// to this original extrusion. Hidden upstream result is intentional;
+    /// its immutable native geometry is the reference, not the visible cut.
+    fn editable_blind_group<'a>(
+        &self,
+        document: &'a ProjectDocument,
+    ) -> Result<
+        (
+            &'a mecha_domain::ExtrudeFeature,
+            &'a mecha_domain::Sketch,
+            mecha_geometry::PlaneFrame3,
+            mecha_geometry::PlaneFrame3,
+            f64,
+        ),
+        NativeTopologyError,
+    > {
+        use crate::sketch_placement::{
+            plane_axes_match, resolve_authored_sketch_plane, resolve_rigid_component_transform,
+            resolve_sketch_plane, signed_plane_height,
+        };
+        use mecha_domain::{ExtrudeOperation, SketchGeometry};
+        let refuse = || {
+            NativeTopologyError::HoleEdit("requires a current isolated circular Pocket with one unshared terminal result and an unconstrained source sketch".into())
+        };
+        self.ensure_current(document)?;
+        let root = document
+            .extrude_features
+            .iter()
+            .find(|f| f.id == self.identity.feature_id && f.operation == ExtrudeOperation::NewSolid)
+            .ok_or_else(refuse)?;
+        let mut children = document.extrude_features.iter().filter(|f| {
+            f.operation
+                == (ExtrudeOperation::Pocket {
+                    target_feature_id: root.id,
+                })
+        });
+        let pocket = children.next().ok_or_else(refuse)?;
+        if children.next().is_some()
+            || document.extrude_features.iter().any(|f| {
+                f.operation
+                    == (ExtrudeOperation::Pocket {
+                        target_feature_id: pocket.id,
+                    })
+            })
+        {
+            return Err(refuse());
+        }
+        let child_identity = current_identity(document, pocket.id)?;
+        if !document.generated_geometry_provenance.iter().any(|p| {
+            p.geometry_asset_id == child_identity.asset_id
+                && p.upstream_geometry_asset_id == Some(self.identity.asset_id)
+        }) {
+            return Err(refuse());
+        }
+        let sketch = document
+            .sketches
+            .iter()
+            .find(|s| s.id == pocket.source_sketch_id)
+            .ok_or_else(refuse)?;
+        let support = sketch.extrusion_cap_support.as_ref().ok_or_else(refuse)?;
+        if support.feature_id != root.id
+            || !sketch.constraints.is_empty()
+            || document
+                .extrude_features
+                .iter()
+                .filter(|f| f.source_sketch_id == sketch.id)
+                .count()
+                != 1
+            || !pocket.valid_blind_circle_depths(sketch)
+            || sketch
+                .entities
+                .iter()
+                .any(|e| !e.construction && !matches!(e.geometry, SketchGeometry::Circle { .. }))
+        {
+            return Err(refuse());
+        }
+        let mut root_parts = document
+            .components
+            .iter()
+            .filter(|c| c.geometry_asset_id == Some(self.identity.asset_id));
+        let root_part = root_parts.next().ok_or_else(refuse)?;
+        let mut result_parts = document
+            .components
+            .iter()
+            .filter(|c| c.geometry_asset_id == Some(child_identity.asset_id));
+        let result_part = result_parts.next().ok_or_else(refuse)?;
+        if root_parts.next().is_some()
+            || result_parts.next().is_some()
+            || root_part.id != support.occurrence_id
+            || root_part.transform != result_part.transform
+            || root_part.parent_component_id != result_part.parent_component_id
+        {
+            return Err(refuse());
+        }
+        let source = resolve_sketch_plane(document, root.source_reference_frame_id)?;
+        let world = resolve_authored_sketch_plane(document, sketch)?;
+        let inverse = resolve_rigid_component_transform(document, root_part.id)?.inverse();
+        let plane = mecha_geometry::PlaneFrame3 {
+            origin_m: inverse.transform_point(world.origin_m),
+            x_axis_unit: inverse.transform_vector(world.x_axis_unit),
+            y_axis_unit: inverse.transform_vector(world.y_axis_unit),
+            normal_unit: inverse.transform_vector(world.normal_unit),
+        };
+        plane.validate()?;
+        if crate::feature_recompute::unique_positive_end_cap(&self.catalog, source, root.distance_m)
+            .is_none()
+            || !plane_axes_match(plane.normal_unit, source.normal_unit.map(|v| -v))
+            || (signed_plane_height(source, plane.origin_m)
+                - root.distance_m
+                - support.outside_offset_m)
+                .abs()
+                > 1e-8
+        {
+            return Err(refuse());
+        }
+        Ok((pocket, sketch, source, plane, root.distance_m))
+    }
+
+    fn group_requests(
+        source: mecha_geometry::PlaneFrame3,
+        plane: mecha_geometry::PlaneFrame3,
+        height: f64,
+        rows: &[BlindCircleEditRow],
+    ) -> Vec<mecha_geometry::ConvexPrismBlindCircleRequest> {
+        rows.iter()
+            .map(|row| {
+                let p = plane.map_point(row.center_m);
+                let d = std::array::from_fn::<_, 3, _>(|i| p[i] - source.origin_m[i]);
+                mecha_geometry::ConvexPrismBlindCircleRequest {
+                    source_plane: source,
+                    prism_height_m: height,
+                    center_m: [source.x_axis_unit, source.y_axis_unit]
+                        .map(|axis| (0..3).map(|i| axis[i] * d[i]).sum()),
+                    radius_m: row.diameter_m * 0.5,
+                    depth_m: row.depth_m,
+                }
+            })
+            .collect()
+    }
+
+    /// Load existing design intent, proving all old circles qualify for
+    /// constructive blind cutting before offering a replacement editor.
+    pub fn existing_blind_group_rows(
+        &self,
+        document: &ProjectDocument,
+    ) -> Result<Vec<BlindCircleEditRow>, NativeTopologyError> {
+        let (feature, sketch, source, plane, height) = self.editable_blind_group(document)?;
+        let offset = sketch
+            .extrusion_cap_support
+            .as_ref()
+            .unwrap()
+            .outside_offset_m;
+        let rows = sketch
+            .entities
+            .iter()
+            .filter(|e| !e.construction)
+            .map(|e| {
+                let mecha_domain::SketchGeometry::Circle { center_m, radius_m } = e.geometry else {
+                    unreachable!()
+                };
+                Ok(BlindCircleEditRow {
+                    entity_id: Some(e.id),
+                    center_m,
+                    diameter_m: radius_m * 2.,
+                    depth_m: feature.blind_circle_depth_m(e.id, offset).ok_or_else(|| {
+                        NativeTopologyError::HoleEdit("missing circle depth".into())
+                    })?,
+                })
+            })
+            .collect::<Result<Vec<_>, NativeTopologyError>>()?;
+        if rows.len() != feature.profile_entity_ids.len()
+            || rows
+                .iter()
+                .any(|r| !feature.profile_entity_ids.contains(&r.entity_id.unwrap()))
+        {
+            return Err(NativeTopologyError::HoleEdit(
+                "circle profile identity does not match history".into(),
+            ));
+        }
+        mecha_geometry::topology::validate_convex_prism_blind_circles_target(
+            &self.catalog,
+            &Self::group_requests(source, plane, height, &rows),
+        )?;
+        Ok(rows)
+    }
+
+    /// Replace the group definition in a single document transaction. Existing
+    /// IDs survive geometry edits; only explicit new rows receive new IDs.
+    /// Native base and previous published Pocket are never modified here.
+    pub fn edit_existing_blind_group(
+        &self,
+        document: &ProjectDocument,
+        rows: &[BlindCircleEditRow],
+    ) -> Result<(mecha_domain::Sketch, mecha_domain::ExtrudeFeature), NativeTopologyError> {
+        self.existing_blind_group_rows(document)?;
+        let (old, sketch, source, plane, height) = self.editable_blind_group(document)?;
+        mecha_geometry::topology::validate_convex_prism_blind_circles_target(
+            &self.catalog,
+            &Self::group_requests(source, plane, height, rows),
+        )?;
+        let offset = sketch
+            .extrusion_cap_support
+            .as_ref()
+            .unwrap()
+            .outside_offset_m;
+        let mut next = sketch.clone();
+        next.entities.retain(|e| e.construction);
+        let mut depths = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for row in rows {
+            let geometry = mecha_domain::SketchGeometry::Circle {
+                center_m: row.center_m,
+                radius_m: row.diameter_m * 0.5,
+            };
+            let entity = if let Some(id) = row.entity_id {
+                let mut e = sketch
+                    .entities
+                    .iter()
+                    .find(|e| e.id == id && !e.construction && seen.insert(id))
+                    .cloned()
+                    .ok_or_else(|| {
+                        NativeTopologyError::HoleEdit("unknown or duplicate circle ID".into())
+                    })?;
+                e.geometry = geometry;
+                e
+            } else {
+                mecha_domain::SketchEntity::new(geometry)
+            };
+            depths.push(mecha_domain::BlindCircleDepth {
+                entity_id: entity.id,
+                depth_m: row.depth_m,
+            });
+            next.entities.push(entity);
+        }
+        let travel = offset + rows.iter().map(|r| r.depth_m).fold(0., f64::max);
+        let definition = crate::create_pocket_feature(
+            &next,
+            old.name.clone(),
+            travel,
+            self.identity.feature_id,
+            Default::default(),
+        )
+        .map_err(|e| NativeTopologyError::HoleEdit(e.to_string()))?;
+        let mut feature = old.clone();
+        feature.profile_entity_ids = definition.profile_entity_ids;
+        feature.profile_signature_sha256 = definition.profile_signature_sha256;
+        feature.distance_m = travel;
+        feature.blind_circle_depths = if rows.len() > 1 { depths } else { vec![] };
+        if !feature.valid_blind_circle_depths(&next) {
+            return Err(NativeTopologyError::HoleEdit(
+                "invalid edited depth mapping".into(),
+            ));
+        }
+        Ok((next, feature))
     }
 
     pub fn resolve(

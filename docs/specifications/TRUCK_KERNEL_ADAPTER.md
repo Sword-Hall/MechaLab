@@ -388,3 +388,19 @@ the greatest depth stays unchanged. In the feature history, each mapped
 circle has its own physical-depth editor; a valid legacy multi-circle
 Pocket can opt into individual depths. The worker rejects stale, invalid
 or non-circular mappings and preserves previous geometry on failure.
+
+### Edit an existing circular Pocket group
+In feature history, **Edit hole group on original cap** opens the original
+native root catalog, even though that root is hidden behind its terminal
+Pocket. **Load existing hole group** retrieves the authored circle IDs,
+local sketch coordinates, diameters and physical depths. Add, move,
+resize, remove or change depth, then **Apply hole group and rebuild**.
+Existing circles preserve UUIDs; new rows receive new UUIDs. The Pocket
+and source sketch IDs remain unchanged. A single atomic sketch/feature
+transaction updates the profile signature and depth map, with undo/redo
+and standard atomic geometry regeneration. Removing every hole is not
+supported here (use feature deletion); constrained sketches, shared
+results, extra feature consumers, stale or ambiguous native results and
+non-circular groups are refused. The original verified native convex
+prism preflights all proposed cavities before committing an edit. The
+editor is not a general curved Boolean or chained Pocket operation.

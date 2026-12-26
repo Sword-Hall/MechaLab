@@ -2913,6 +2913,21 @@ impl MechaLabApp {
         }
     }
 
+    #[cfg(feature = "truck-kernel")]
+    fn apply_existing_blind_group_edit(&mut self,revision:u64,sketch:Sketch,feature:mecha_domain::ExtrudeFeature) {
+        if self.busy || self.pending_reconciliation.is_some() || self.pending_feature_recompute.is_some(){
+            self.status="Document busy; reload the hole group.".into();return;
+        }
+        let id=feature.id;
+        match self.session.execute_batch(vec![
+            DocumentCommand::UpdateSketch{sketch:Box::new(sketch)},
+            DocumentCommand::UpdateExtrudeFeature{feature:Box::new(feature)},
+        ],revision){
+            Ok(_)=>{self.status="Hole group updated; validating native result.".into();self.request_feature_recompute(id,true);}
+            Err(error)=>self.status=format!("Could not update hole group: {error}"),
+        }
+    }
+
     fn draw_sketch_workbench(&mut self, ctx: &egui::Context) {
         if !self.show_sketch_workbench {
             return;
@@ -4221,6 +4236,13 @@ impl MechaLabApp {
                         }
                         let can_edit = !self.busy && self.pending_reconciliation.is_none();
                         let cap_sketch=self.session.document().sketches.iter().find(|s|s.id==feature.source_sketch_id && s.extrusion_cap_support.is_some());
+                        #[cfg(feature="truck-boolean")]
+                        if let Some(sketch)=cap_sketch
+                            && feature.state==ExtrudeFeatureState::UpToDate
+                            && ui.add_enabled(can_edit && self.pending_feature_recompute.is_none() && !self.native_topology.is_busy(),egui::Button::new("Edit hole group on original cap")).clicked()
+                        {
+                            inspect_feature_id=sketch.extrusion_cap_support.as_ref().map(|s|s.feature_id);
+                        }
                         if !feature.blind_circle_depths.is_empty() {
                             ui.weak("Independent physical blind depths (mm)");
                             if let Some(sketch)=cap_sketch {
@@ -6026,6 +6048,7 @@ impl eframe::App for MechaLabApp {
                 native_topology_workbench::NativeTopologyAction::Sketch{revision,frame,sketch}=>self.create_fixed_face_sketch(revision,frame,sketch),
                 native_topology_workbench::NativeTopologyAction::ThroughHole{revision,sketch,feature}=>self.apply_through_hole_profile_edit(revision,sketch,feature),
                 native_topology_workbench::NativeTopologyAction::BlindHole{revision,frame,sketch,feature}=>self.apply_blind_circle_feature_edit(revision,frame,sketch,feature),
+                native_topology_workbench::NativeTopologyAction::EditBlindGroup{revision,sketch,feature}=>self.apply_existing_blind_group_edit(revision,sketch,feature),
             }
         }
         self.draw_assembly_workbench(&ctx);

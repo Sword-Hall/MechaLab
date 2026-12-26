@@ -67,7 +67,9 @@ autocomplete classifier.
    uses a validated constructive native cavity on a straight strictly convex
    polygon prism, with a proper floor and cylinder wall. One cap-supported Pocket
    can contain 1–16 disjoint editable circles with individually adjustable
-   depth, bound to source sketch entity IDs in schema v19. General curved Boolean,
+   depth, bound to source sketch entity IDs in schema v19. Existing isolated
+   circular Pocket groups may add, move, resize or remove circles while
+   preserving retained identities and the source/Pocket feature history. General curved Boolean,
    multi-cut chains on pre-cut targets, fillets and broader stable dependency
    remapping remain.
 3. **Assembly review and solve:** accurate body/joint constraint-state

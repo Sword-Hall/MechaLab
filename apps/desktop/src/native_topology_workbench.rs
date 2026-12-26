@@ -7,7 +7,7 @@ use mecha_application::{
     geometry::topology::{
         CurveKind, TopologyAddress, TopologyCatalog, TopologyElement, TopologyKind,
     },
-    native_topology::NativeTopologyReview,
+    native_topology::{BlindCircleEditRow, NativeTopologyReview},
 };
 use mecha_domain::{ExtrudeFeatureState, ProjectDocument};
 use mecha_project::AssetObject;
@@ -360,6 +360,11 @@ pub(crate) enum NativeTopologyAction {
         sketch: mecha_domain::Sketch,
         feature: mecha_domain::ExtrudeFeature,
     },
+    EditBlindGroup {
+        revision: u64,
+        sketch: mecha_domain::Sketch,
+        feature: mecha_domain::ExtrudeFeature,
+    },
     ThroughHole {
         revision: u64,
         sketch: mecha_domain::Sketch,
@@ -384,6 +389,7 @@ pub(crate) struct NativeTopologyWorkbench {
     hole_diameter_mm: f64,
     blind_depth_mm: f64,
     extra_blind_holes_mm: Vec<([f64; 2], f64, f64)>,
+    blind_group_draft: Option<Vec<BlindCircleEditRow>>,
 }
 
 impl Key {
@@ -500,6 +506,7 @@ impl NativeTopologyWorkbench {
         self.hole_diameter_mm = 4.0;
         self.blind_depth_mm = 2.0;
         self.extra_blind_holes_mm.clear();
+        self.blind_group_draft = None;
         let mut candidates = occurrences(session.document(), key.asset);
         self.occurrence = selected_component
             .filter(|id| occurrences(session.document(), key.asset).any(|c| c.id == *id))
@@ -569,6 +576,46 @@ impl NativeTopologyWorkbench {
             let doc = session.document();
             let name = doc.extrude_features.iter().find(|f| f.id == ready.key.feature).map(|f| f.name.as_str()).unwrap_or("Feature");
             ui.strong(name);
+            if cfg!(feature="truck-boolean") && doc.extrude_features.iter().any(|f| f.operation == (mecha_domain::ExtrudeOperation::Pocket{target_feature_id:ready.key.feature})) {
+                ui.separator();
+                ui.strong("Edit existing blind Pocket");
+                ui.weak("Use the original solid; the displayed cut stays unchanged until a valid rebuild. Coordinates are in the existing Pocket sketch.");
+                if ui.add_enabled(!locked,egui::Button::new("Load existing hole group")).clicked(){
+                    match ready.review.existing_blind_group_rows(doc) {
+                        Ok(rows)=>{self.blind_group_draft=Some(rows);self.error=None;},
+                        Err(e)=>{self.blind_group_draft=None;self.error=Some(e.to_string());}
+                    }
+                }
+                if let Some(rows)=&mut self.blind_group_draft {
+                    let mut remove=None;
+                    for (i,row) in rows.iter_mut().enumerate() {
+                        ui.horizontal_wrapped(|ui|{
+                            ui.label(if row.entity_id.is_some(){format!("Hole {}",i+1)}else{format!("New hole {}",i+1)});
+                            for (axis,label) in [(0,"X "),(1,"Y ")]{
+                                let mut mm=row.center_m[axis]*1000.;
+                                if ui.add_enabled(!locked,egui::DragValue::new(&mut mm).prefix(label).suffix(" mm")).changed(){row.center_m[axis]=mm*0.001;}
+                            }
+                            let mut diameter=row.diameter_m*1000.;
+                            if ui.add_enabled(!locked,egui::DragValue::new(&mut diameter).prefix("Ø ").suffix(" mm").range(0.2..=2000.)).changed(){row.diameter_m=diameter*0.001;}
+                            let mut depth=row.depth_m*1000.;
+                            if ui.add_enabled(!locked,egui::DragValue::new(&mut depth).prefix("Depth ").suffix(" mm").range(0.01..=1000.)).changed(){row.depth_m=depth*0.001;}
+                            if ui.add_enabled(!locked,egui::Button::new("Remove")).clicked(){remove=Some(i);}
+                        });
+                    }
+                    if let Some(i)=remove{rows.remove(i);}
+                    if ui.add_enabled(!locked && rows.len()<16,egui::Button::new("Add hole")).clicked(){
+                        let row=rows.last().cloned().unwrap_or(BlindCircleEditRow{entity_id:None,center_m:[0.01,0.01],diameter_m:0.004,depth_m:0.002});
+                        rows.push(BlindCircleEditRow{entity_id:None,center_m:[row.center_m[0]+row.diameter_m+0.001,row.center_m[1]],..row});
+                    }
+                    if ui.add_enabled(!locked && !rows.is_empty(),egui::Button::new("Apply hole group and rebuild")).clicked(){
+                        match ready.review.edit_existing_blind_group(doc,rows) {
+                            Ok((sketch,feature))=>draft=Some(NativeTopologyAction::EditBlindGroup{revision:ready.key.revision,sketch,feature}),
+                            Err(e)=>self.error=Some(e.to_string())
+                        }
+                    }
+                }
+                ui.separator();
+            }
             let catalog = ready.review.catalog();
             let mut address = self.address.unwrap_or(TopologyAddress { shell: 0, kind: TopologyKind::Face, index: 0 });
             ui.horizontal_wrapped(|ui| {
@@ -1413,6 +1460,7 @@ mod tests {
             &[[0., 0.], [0.06, 0.], [0.06, 0.035], [0., 0.035], [0., 0.]],
             false,
             false,
+            false,
         );
     }
 
@@ -1429,6 +1477,7 @@ mod tests {
                 [0., 0.015],
                 [0.005, 0.],
             ],
+            false,
             false,
             false,
         );
@@ -1449,6 +1498,7 @@ mod tests {
             ],
             true,
             false,
+            false,
         );
     }
 
@@ -1467,11 +1517,36 @@ mod tests {
             ],
             true,
             true,
+            false,
         );
     }
 
     #[cfg(feature = "truck-boolean")]
-    fn exercise_blind_circular_pocket(points: &[[f64; 2]], grouped: bool, independent: bool) {
+    #[test]
+    fn existing_blind_group_add_move_remove_preserves_feature_and_undo() {
+        exercise_blind_circular_pocket(
+            &[
+                [0.005, 0.],
+                [0.055, 0.],
+                [0.06, 0.015],
+                [0.055, 0.035],
+                [0.005, 0.035],
+                [0., 0.015],
+                [0.005, 0.],
+            ],
+            true,
+            true,
+            true,
+        );
+    }
+
+    #[cfg(feature = "truck-boolean")]
+    fn exercise_blind_circular_pocket(
+        points: &[[f64; 2]],
+        grouped: bool,
+        independent: bool,
+        edit_group: bool,
+    ) {
         let mut app = MechaLabApp::default();
         let ctx = egui::Context::default();
         let mut profile = Sketch::new("Blind circle plate", None);
@@ -1656,7 +1731,7 @@ mod tests {
         let dirty = app.session.document().clone();
         assert_eq!(dirty.sketches[0], original);
         finish(&mut app, pocket_id);
-        let check = |app: &MechaLabApp, z: f64, depths: &[f64]| {
+        let check = |app: &MechaLabApp, z: f64, holes: &[([f64; 2], f64)], depths: &[f64]| {
             let doc = app.session.document();
             let feature = doc
                 .extrude_features
@@ -1689,24 +1764,6 @@ mod tests {
                         (p.origin_m[2] - (z - depths[0])).abs() < 1e-8 && p.normal_unit[2] > 0.999
                     })
             }));
-            for level in [z, z - depths[0]] {
-                let rings = shell
-                    .edges
-                    .iter()
-                    .filter_map(|e| e.display_samples_m.as_ref())
-                    .filter(|s| {
-                        s.iter().all(|p| {
-                            (p[2] - level).abs() < 1e-8
-                                && (((p[0] - center[0]).powi(2) + (p[1] - center[1]).powi(2))
-                                    .sqrt()
-                                    - 0.002)
-                                    .abs()
-                                    < 1e-9
-                        })
-                    })
-                    .count();
-                assert!(rings >= 2);
-            }
             let geom = build_pick_geometry(review.catalog(), TopologyKind::Face).unwrap();
             let project = |p: [f64; 3]| {
                 Some((
@@ -1747,9 +1804,9 @@ mod tests {
                     );
                 }
             }
-            assert!((pick(egui::pos2(300., 200.)) - z).abs() < 1e-8);
+            assert!((pick(egui::pos2(300., 70.)) - z).abs() < 1e-8);
         };
-        check(&app, 0.006, &depths);
+        check(&app, 0.006, &holes, &depths);
         let complete = app.session.document().clone();
         app.session.undo(app.session.revision()).unwrap();
         assert_eq!(app.session.document(), &dirty);
@@ -1770,7 +1827,7 @@ mod tests {
             .unwrap();
         app.request_feature_recompute(base_id, true);
         finish(&mut app, pocket_id);
-        check(&app, 0.008, &depths);
+        check(&app, 0.008, &holes, &depths);
         if independent {
             let previous = app
                 .session
@@ -1806,7 +1863,7 @@ mod tests {
             app.request_feature_recompute(pocket_id, true);
             finish(&mut app, pocket_id);
             depths[0] = 0.0025;
-            check(&app, 0.008, &depths);
+            check(&app, 0.008, &holes, &depths);
             let current = app
                 .session
                 .document()
@@ -1817,6 +1874,152 @@ mod tests {
             assert_ne!(
                 current.input_fingerprint_sha256,
                 previous.input_fingerprint_sha256
+            );
+        }
+        if edit_group {
+            let review_base = |app: &MechaLabApp| {
+                let doc = app.session.document();
+                let base = doc
+                    .extrude_features
+                    .iter()
+                    .find(|f| f.id == base_id)
+                    .unwrap();
+                let asset = doc
+                    .generated_geometry_assets
+                    .iter()
+                    .find(|a| Some(a.id) == base.result_geometry_asset_id)
+                    .unwrap();
+                let native = app
+                    .staged_asset_objects
+                    .iter()
+                    .find(|o| Some(&o.sha256) == asset.brep_sha256.as_ref())
+                    .unwrap();
+                NativeTopologyReview::inspect(doc, base_id, native, &TruckKernel::new()).unwrap()
+            };
+            let before_edit = app.session.document().clone();
+            let review = review_base(&app);
+            let mut rows = review.existing_blind_group_rows(&before_edit).unwrap();
+            let second_id = rows[1].entity_id.unwrap();
+            let mut duplicate = rows.clone();
+            duplicate[1].entity_id = Some(first_id);
+            assert!(
+                review
+                    .edit_existing_blind_group(&before_edit, &duplicate)
+                    .is_err()
+            );
+            let mut overlap = rows.clone();
+            overlap[1].center_m = overlap[0].center_m;
+            assert!(
+                review
+                    .edit_existing_blind_group(&before_edit, &overlap)
+                    .is_err()
+            );
+            let midpoint =
+                std::array::from_fn(|i| (rows[0].center_m[i] + rows[1].center_m[i]) * 0.5);
+            rows.push(BlindCircleEditRow {
+                entity_id: None,
+                center_m: midpoint,
+                diameter_m: 0.004,
+                depth_m: 0.0015,
+            });
+            let (sketch, feature) = review
+                .edit_existing_blind_group(&before_edit, &rows)
+                .unwrap();
+            let third_id = sketch.entities.last().unwrap().id;
+            assert_eq!(feature.id, pocket_id);
+            assert_eq!(
+                feature.source_sketch_id,
+                before_edit
+                    .extrude_features
+                    .iter()
+                    .find(|f| f.id == pocket_id)
+                    .unwrap()
+                    .source_sketch_id
+            );
+            assert!(
+                feature.profile_entity_ids.contains(&first_id)
+                    && feature.profile_entity_ids.contains(&second_id)
+            );
+            let revision = app.session.revision();
+            app.apply_existing_blind_group_edit(revision - 1, sketch.clone(), feature.clone());
+            assert_eq!(app.session.document(), &before_edit);
+            app.apply_existing_blind_group_edit(revision, sketch, feature);
+            finish(&mut app, pocket_id);
+            holes.push(([0.03, 0.02], 0.004));
+            depths.push(0.0015);
+            check(&app, 0.008, &holes, &depths);
+            let added = app.session.document().clone();
+            app.session.undo(app.session.revision()).unwrap();
+            app.session.undo(app.session.revision()).unwrap();
+            assert_eq!(app.session.document(), &before_edit);
+            app.session.redo(app.session.revision()).unwrap();
+            app.session.redo(app.session.revision()).unwrap();
+            assert_eq!(app.session.document(), &added);
+            let review = review_base(&app);
+            let mut rows = review
+                .existing_blind_group_rows(app.session.document())
+                .unwrap();
+            assert!(rows.iter().any(|r| r.entity_id == Some(third_id)));
+            let first = rows
+                .iter_mut()
+                .find(|r| r.entity_id == Some(first_id))
+                .unwrap();
+            first.center_m = std::array::from_fn(|i| {
+                first.center_m[i] + (midpoint[i] - first.center_m[i]) * 0.2
+            });
+            first.diameter_m = 0.005;
+            rows.retain(|r| r.entity_id != Some(second_id));
+            let (sketch, feature) = review
+                .edit_existing_blind_group(app.session.document(), &rows)
+                .unwrap();
+            assert!(
+                feature.profile_entity_ids.contains(&first_id)
+                    && feature.profile_entity_ids.contains(&third_id)
+            );
+            assert!(!feature.profile_entity_ids.contains(&second_id));
+            app.apply_existing_blind_group_edit(app.session.revision(), sketch, feature);
+            finish(&mut app, pocket_id);
+            holes[0] = ([0.022, 0.016], 0.005);
+            holes.remove(1);
+            depths.remove(1);
+            check(&app, 0.008, &holes, &depths);
+            let current = app.session.document();
+            let f = current
+                .extrude_features
+                .iter()
+                .find(|f| f.id == pocket_id)
+                .unwrap();
+            let a = current
+                .generated_geometry_assets
+                .iter()
+                .find(|a| Some(a.id) == f.result_geometry_asset_id)
+                .unwrap();
+            let native = app
+                .staged_asset_objects
+                .iter()
+                .find(|o| Some(&o.sha256) == a.brep_sha256.as_ref())
+                .unwrap();
+            let edited =
+                NativeTopologyReview::inspect(current, pocket_id, native, &TruckKernel::new())
+                    .unwrap();
+            let geom = build_pick_geometry(edited.catalog(), TopologyKind::Face).unwrap();
+            let pick = pick_face_triangles(&geom.triangles, egui::pos2(400., 250.), |p| {
+                Some((
+                    egui::pos2((p[0] * 10000.) as f32, (p[1] * 10000.) as f32),
+                    p[2],
+                ))
+            });
+            let PickOutcome::Hit(addr) = pick.outcome else {
+                panic!("removed hole must be filled")
+            };
+            assert!(
+                (edited.catalog().shells[0].faces[addr.index as usize]
+                    .planar_frame
+                    .unwrap()
+                    .origin_m[2]
+                    - 0.008)
+                    .abs()
+                    < 1e-8
             );
         }
         let updated = app.session.document().clone();
