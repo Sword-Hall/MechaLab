@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use crate::{
     ExtrudeFeatureCreateError, ProfileLoopOrientation, ProfileLoopRole, SketchProfileAnalysis,
-    SketchProfileTolerance, analyze_sketch_profiles, create_extrude_feature,
+    SketchProfileTolerance, analyze_sketch_profiles,
 };
 
 /// Create a pocket feature that removes the sketch-normal extrusion from an
@@ -31,7 +31,16 @@ pub fn create_pocket_feature(
     target_feature_id: Uuid,
     tolerance: SketchProfileTolerance,
 ) -> Result<ExtrudeFeature, ExtrudeFeatureCreateError> {
-    let mut feature = create_extrude_feature(sketch, name, depth_m, tolerance)?;
+    let mut feature = crate::extrude_feature::create_extrude_definition(
+        sketch,
+        name,
+        depth_m,
+        tolerance,
+        sketch
+            .extrusion_cap_support
+            .as_ref()
+            .is_some_and(|s| s.feature_id == target_feature_id),
+    )?;
     feature.operation = ExtrudeOperation::Pocket { target_feature_id };
     Ok(feature)
 }
@@ -155,6 +164,52 @@ pub(crate) fn evaluate_cap_pocket_on_plane(
     tolerance: SketchProfileTolerance,
 ) -> Result<BackendShape, PocketEvaluationError> {
     plane.validate()?;
+    // Multiple disjoint circle profiles have no single cutter solid. They
+    // are supported only by this explicitly qualified cap operation.
+    let circles = sketch
+        .entities
+        .iter()
+        .filter(|e| !e.construction)
+        .collect::<Vec<_>>();
+    if circles.len() > 1
+        && circles
+            .iter()
+            .all(|e| matches!(e.geometry, SketchGeometry::Circle { .. }))
+        && analyze_sketch_profiles(sketch, tolerance)?
+            .loops
+            .iter()
+            .all(|p| p.role == ProfileLoopRole::OuterBoundary)
+    {
+        validate_pocket_definition(sketch, feature, target_feature, tolerance)?;
+        if !kernel
+            .descriptor()
+            .supports(KernelCapability::ConvexPrismBlindCircles)
+        {
+            return Err(KernelError::UnsupportedCapability(
+                KernelCapability::ConvexPrismBlindCircles,
+            )
+            .into());
+        }
+        let holes = circles
+            .iter()
+            .map(|e| {
+                let SketchGeometry::Circle { center_m, radius_m } = e.geometry else {
+                    unreachable!()
+                };
+                let c = plane.map_point(center_m);
+                let d = std::array::from_fn::<_, 3, _>(|i| c[i] - source_plane.origin_m[i]);
+                mecha_geometry::ConvexPrismBlindCircleRequest {
+                    source_plane,
+                    prism_height_m: target_feature.distance_m,
+                    center_m: [source_plane.x_axis_unit, source_plane.y_axis_unit]
+                        .map(|axis| (0..3).map(|i| axis[i] * d[i]).sum()),
+                    radius_m,
+                    depth_m: feature.distance_m - outside_offset_m,
+                }
+            })
+            .collect::<Vec<_>>();
+        return Ok(kernel.convex_prism_blind_circles(target_solid, &holes)?);
+    }
     let request = validated_pocket_cutter_request(sketch, feature, target_feature, tolerance)?;
     if request.hole_boundaries.is_empty()
         && let [
@@ -201,6 +256,22 @@ fn validated_pocket_cutter_request(
     target_feature: &ExtrudeFeature,
     tolerance: SketchProfileTolerance,
 ) -> Result<ExtrudeRequest, PocketEvaluationError> {
+    validate_pocket_definition(sketch, feature, target_feature, tolerance)?;
+    let analysis = analyze_sketch_profiles(sketch, tolerance)?;
+    Ok(pocket_cutter_request(
+        sketch,
+        &analysis,
+        feature.distance_m,
+        tolerance,
+    )?)
+}
+
+fn validate_pocket_definition(
+    sketch: &Sketch,
+    feature: &ExtrudeFeature,
+    target_feature: &ExtrudeFeature,
+    tolerance: SketchProfileTolerance,
+) -> Result<(), PocketEvaluationError> {
     let target_feature_id = match feature.operation {
         ExtrudeOperation::Pocket { target_feature_id } => target_feature_id,
         ExtrudeOperation::NewSolid => return Err(PocketEvaluationError::InvalidFeatureReferences),
@@ -218,21 +289,20 @@ fn validated_pocket_cutter_request(
         return Err(PocketEvaluationError::TargetNotReady);
     }
 
-    let current_definition =
-        create_extrude_feature(sketch, feature.name.clone(), feature.distance_m, tolerance)?;
+    let current_definition = create_pocket_feature(
+        sketch,
+        feature.name.clone(),
+        feature.distance_m,
+        target_feature_id,
+        tolerance,
+    )?;
     if current_definition.profile_entity_ids != feature.profile_entity_ids
         || current_definition.profile_signature_sha256 != feature.profile_signature_sha256
     {
         return Err(PocketEvaluationError::ProfileChanged);
     }
 
-    let analysis = analyze_sketch_profiles(sketch, tolerance)?;
-    Ok(pocket_cutter_request(
-        sketch,
-        &analysis,
-        feature.distance_m,
-        tolerance,
-    )?)
+    Ok(())
 }
 
 fn pocket_cutter_request(
@@ -241,6 +311,17 @@ fn pocket_cutter_request(
     depth_m: f64,
     tolerance: SketchProfileTolerance,
 ) -> Result<ExtrudeRequest, KernelError> {
+    if analysis
+        .loops
+        .iter()
+        .filter(|p| p.role == ProfileLoopRole::OuterBoundary)
+        .count()
+        != 1
+    {
+        return Err(KernelError::InvalidRequest(
+            "multiple outer regions require qualified cap circular Pocket".into(),
+        ));
+    }
     let outer = analysis
         .loops
         .iter()

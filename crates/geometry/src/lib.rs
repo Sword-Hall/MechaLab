@@ -58,6 +58,7 @@ pub enum KernelCapability {
     BooleanDifference,
     RectangularPrismBlindCircle,
     ConvexPrismBlindCircle,
+    ConvexPrismBlindCircles,
     ShapeValidation,
     TopologyInspection,
     Tessellation,
@@ -595,6 +596,17 @@ pub trait GeometryKernel {
     ) -> Result<BackendShape, KernelError> {
         Err(KernelError::UnsupportedCapability(
             KernelCapability::ConvexPrismBlindCircle,
+        ))
+    }
+
+    /// Independent disjoint circular cavities from one original positive cap.
+    fn convex_prism_blind_circles(
+        &self,
+        _target: &BackendShape,
+        _requests: &[ConvexPrismBlindCircleRequest],
+    ) -> Result<BackendShape, KernelError> {
+        Err(KernelError::UnsupportedCapability(
+            KernelCapability::ConvexPrismBlindCircles,
         ))
     }
 

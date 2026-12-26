@@ -383,6 +383,7 @@ pub(crate) struct NativeTopologyWorkbench {
     hole_center_mm: [f64; 2],
     hole_diameter_mm: f64,
     blind_depth_mm: f64,
+    extra_blind_holes_mm: Vec<([f64; 2], f64)>,
 }
 
 impl Key {
@@ -498,6 +499,7 @@ impl NativeTopologyWorkbench {
         self.hole_center_mm = [10.0, 10.0];
         self.hole_diameter_mm = 4.0;
         self.blind_depth_mm = 2.0;
+        self.extra_blind_holes_mm.clear();
         let mut candidates = occurrences(session.document(), key.asset);
         self.occurrence = selected_component
             .filter(|id| occurrences(session.document(), key.asset).any(|c| c.id == *id))
@@ -653,11 +655,27 @@ impl NativeTopologyWorkbench {
                     }
                     if cfg!(feature="truck-boolean"){
                         ui.strong("Separate blind circular Pocket");
-                        ui.weak("Exact straight convex polygon prism, with an existing rigid body. Depth is measured below the selected terminal cap.");
+                        ui.weak("Exact straight convex polygon prism, with an existing rigid body. All circles share the depth measured below the selected terminal cap.");
                         ui.add(egui::DragValue::new(&mut self.blind_depth_mm).prefix("Blind depth ").suffix(" mm").range(0.01..=1000.0));
+                        let mut remove = None;
+                        for (i,(center,diameter)) in self.extra_blind_holes_mm.iter_mut().enumerate() {
+                            ui.horizontal(|ui| {
+                                ui.label(format!("Hole {}",i+2));
+                                ui.add(egui::DragValue::new(&mut center[0]).prefix("X ").suffix(" mm"));
+                                ui.add(egui::DragValue::new(&mut center[1]).prefix("Y ").suffix(" mm"));
+                                ui.add(egui::DragValue::new(diameter).prefix("Ø ").suffix(" mm").range(0.2..=2000.));
+                                if ui.button("Remove").clicked(){remove=Some(i);}
+                            });
+                        }
+                        if let Some(i)=remove{self.extra_blind_holes_mm.remove(i);}
+                        if ui.add_enabled(!locked && self.extra_blind_holes_mm.len()<15,egui::Button::new("Add another blind circle")).clicked(){
+                            let last=self.extra_blind_holes_mm.last().copied().unwrap_or((self.hole_center_mm,self.hole_diameter_mm));
+                            self.extra_blind_holes_mm.push(([last.0[0]+last.1+1.,last.0[1]],last.1));
+                        }
                         if ui.add_enabled(!locked,egui::Button::new("Create blind circular Pocket")).clicked(){
+                            let holes=std::iter::once((self.hole_center_mm,self.hole_diameter_mm)).chain(self.extra_blind_holes_mm.iter().copied()).map(|(center,diameter)|(center.map(|v|v*0.001),diameter*0.001)).collect::<Vec<_>>();
                             match ready.review.reference(doc,address).and_then(|reference|
-                                ready.review.blind_circle_feature_edit(doc,&reference,occurrence,self.hole_center_mm.map(|v|v*0.001),self.hole_diameter_mm*0.001,self.blind_depth_mm*0.001)){
+                                ready.review.blind_circles_feature_edit(doc,&reference,occurrence,&holes,self.blind_depth_mm*0.001)){
                                 Ok((frame,sketch,feature))=>draft=Some(NativeTopologyAction::BlindHole{revision:ready.key.revision,frame,sketch,feature}),
                                 Err(e)=>self.error=Some(e.to_string()),
                             }
@@ -1390,31 +1408,48 @@ mod tests {
     #[cfg(feature = "truck-boolean")]
     #[test]
     fn direct_blind_circular_pocket_preserves_exact_floor_and_parametric_depth() {
-        exercise_blind_circular_pocket(&[
-            [0., 0.],
-            [0.06, 0.],
-            [0.06, 0.035],
-            [0., 0.035],
-            [0., 0.],
-        ]);
+        exercise_blind_circular_pocket(
+            &[[0., 0.], [0.06, 0.], [0.06, 0.035], [0., 0.035], [0., 0.]],
+            false,
+        );
     }
 
     #[cfg(feature = "truck-boolean")]
     #[test]
     fn direct_blind_circle_on_hexagonal_plate_follows_thickness() {
-        exercise_blind_circular_pocket(&[
-            [0.005, 0.],
-            [0.055, 0.],
-            [0.06, 0.015],
-            [0.055, 0.035],
-            [0.005, 0.035],
-            [0., 0.015],
-            [0.005, 0.],
-        ]);
+        exercise_blind_circular_pocket(
+            &[
+                [0.005, 0.],
+                [0.055, 0.],
+                [0.06, 0.015],
+                [0.055, 0.035],
+                [0.005, 0.035],
+                [0., 0.015],
+                [0.005, 0.],
+            ],
+            false,
+        );
     }
 
     #[cfg(feature = "truck-boolean")]
-    fn exercise_blind_circular_pocket(points: &[[f64; 2]]) {
+    #[test]
+    fn grouped_blind_circular_pocket_on_hexagonal_plate_survives_rebuild() {
+        exercise_blind_circular_pocket(
+            &[
+                [0.005, 0.],
+                [0.055, 0.],
+                [0.06, 0.015],
+                [0.055, 0.035],
+                [0.005, 0.035],
+                [0., 0.015],
+                [0.005, 0.],
+            ],
+            true,
+        );
+    }
+
+    #[cfg(feature = "truck-boolean")]
+    fn exercise_blind_circular_pocket(points: &[[f64; 2]], grouped: bool) {
         let mut app = MechaLabApp::default();
         let ctx = egui::Context::default();
         let mut profile = Sketch::new("Blind circle plate", None);
@@ -1538,13 +1573,35 @@ mod tests {
                 .blind_circle_feature_edit(&before, &reference, part.id, center, 0.004, 0.006)
                 .is_err()
         );
+        let mut holes = vec![(center, 0.004)];
+        if grouped {
+            holes.push(([0.04, 0.025], 0.006));
+        }
+        assert!(
+            ready
+                .review
+                .blind_circles_feature_edit(
+                    &before,
+                    &reference,
+                    part.id,
+                    &[(center, 0.004), ([0.024, 0.015], 0.004)],
+                    0.002
+                )
+                .is_err()
+        );
         let (frame, sketch, feature) = ready
             .review
-            .blind_circle_feature_edit(&before, &reference, part.id, center, 0.004, 0.002)
+            .blind_circles_feature_edit(&before, &reference, part.id, &holes, 0.002)
             .unwrap();
         let pocket_id = feature.id;
         assert!((feature.distance_m - 0.0022).abs() < 1e-12);
-        assert_eq!(sketch.entities.len(), 1);
+        assert_eq!(sketch.entities.len(), holes.len());
+        if grouped {
+            assert!(
+                create_extrude_feature(&sketch, "not a new solid", 0.0022, Default::default())
+                    .is_err()
+            );
+        }
         let revision = app.session.revision();
         app.apply_blind_circle_feature_edit(
             revision - 1,
@@ -1579,7 +1636,7 @@ mod tests {
             let shell = &review.catalog().shells[0];
             assert_eq!(doc.sketches[0], original);
             assert!(shell.faces.iter().any(|f| {
-                f.wires.len() == 2
+                f.wires.len() == holes.len() + 1
                     && f.planar_frame
                         .is_some_and(|p| (p.origin_m[2] - z).abs() < 1e-8)
             }));
@@ -1622,7 +1679,30 @@ mod tests {
                 }
                 other => panic!("expected planar hit: {other:?}"),
             };
-            assert!((pick(egui::pos2(200., 150.)) - (z - 0.002)).abs() < 1e-8);
+            for (center, diameter) in &holes {
+                assert!(
+                    (pick(egui::pos2(
+                        (center[0] * 10000.) as f32,
+                        (center[1] * 10000.) as f32
+                    )) - (z - 0.002))
+                        .abs()
+                        < 1e-8
+                );
+                for level in [z, z - 0.002] {
+                    assert!(
+                        shell
+                            .edges
+                            .iter()
+                            .filter_map(|e| e.display_samples_m.as_ref())
+                            .filter(|samples| samples.iter().all(|p| (p[2] - level).abs() < 1e-8
+                                && ((p[0] - center[0]).hypot(p[1] - center[1]) - diameter * 0.5)
+                                    .abs()
+                                    < 1e-9))
+                            .count()
+                            >= 2
+                    );
+                }
+            }
             assert!((pick(egui::pos2(300., 200.)) - z).abs() < 1e-8);
         };
         check(&app, 0.006);

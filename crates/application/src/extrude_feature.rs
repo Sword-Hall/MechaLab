@@ -220,6 +220,16 @@ pub fn create_extrude_feature(
     distance_m: f64,
     tolerance: SketchProfileTolerance,
 ) -> Result<ExtrudeFeature, ExtrudeFeatureCreateError> {
+    create_extrude_definition(sketch, name, distance_m, tolerance, false)
+}
+
+pub(crate) fn create_extrude_definition(
+    sketch: &Sketch,
+    name: impl Into<String>,
+    distance_m: f64,
+    tolerance: SketchProfileTolerance,
+    allow_multiple_cap_circles: bool,
+) -> Result<ExtrudeFeature, ExtrudeFeatureCreateError> {
     if !distance_m.is_finite() || distance_m <= 1.0e-12 || distance_m > MAX_EXTRUDE_DISTANCE_M {
         return Err(ExtrudeFeatureCreateError::InvalidDistance);
     }
@@ -237,7 +247,17 @@ pub fn create_extrude_feature(
     if outer_count == 0 {
         return Err(ExtrudeFeatureCreateError::NoMaterialRegion);
     }
-    if outer_count != 1 {
+    if outer_count != 1
+        && !(allow_multiple_cap_circles
+            && sketch.extrusion_cap_support.is_some()
+            && (2..=16).contains(&outer_count)
+            && outer_count == analysis.loops.len()
+            && sketch
+                .entities
+                .iter()
+                .filter(|e| !e.construction)
+                .all(|e| matches!(e.geometry, mecha_domain::SketchGeometry::Circle { .. })))
+    {
         return Err(ExtrudeFeatureCreateError::MultipleOuterRegions);
     }
     if analysis

@@ -498,6 +498,31 @@ impl NativeTopologyReview {
         ),
         NativeTopologyError,
     > {
+        self.blind_circles_feature_edit(
+            document,
+            reference,
+            occurrence,
+            &[(center_m, diameter_m)],
+            depth_m,
+        )
+    }
+
+    /// Multiple disjoint circles in a single editable Pocket at one depth.
+    pub fn blind_circles_feature_edit(
+        &self,
+        document: &ProjectDocument,
+        reference: &NativeTopologyReference,
+        occurrence: Uuid,
+        holes: &[([f64; 2], f64)],
+        depth_m: f64,
+    ) -> Result<
+        (
+            mecha_domain::ReferenceFrame,
+            mecha_domain::Sketch,
+            mecha_domain::ExtrudeFeature,
+        ),
+        NativeTopologyError,
+    > {
         const OFFSET: f64 = 0.0002;
         let (frame, mut sketch) =
             self.following_cap_sketch(document, reference, occurrence, OFFSET)?;
@@ -520,37 +545,48 @@ impl NativeTopologyReview {
             document,
             target.source_reference_frame_id,
         )?;
-        let request = mecha_geometry::ConvexPrismBlindCircleRequest {
-            source_plane,
-            prism_height_m: target.distance_m,
-            center_m,
-            radius_m: diameter_m * 0.5,
-            depth_m,
-        };
-        mecha_geometry::topology::validate_convex_prism_blind_circle_target(
+        let requests = holes
+            .iter()
+            .map(
+                |&(center_m, diameter_m)| mecha_geometry::ConvexPrismBlindCircleRequest {
+                    source_plane,
+                    prism_height_m: target.distance_m,
+                    center_m,
+                    radius_m: diameter_m * 0.5,
+                    depth_m,
+                },
+            )
+            .collect::<Vec<_>>();
+        mecha_geometry::topology::validate_convex_prism_blind_circles_target(
             &self.catalog,
-            &request,
+            &requests,
         )?;
-        let mut point = source_plane.map_point(center_m);
-        for i in 0..3 {
-            point[i] += source_plane.normal_unit[i] * (target.distance_m + OFFSET);
-        }
-        let local = crate::sketch_placement::RigidTransform::from_transform(&frame.transform)?
-            .inverse()
-            .transform_point(point);
-        if local[2].abs() > 1e-8 {
-            return Err(NativeTopologyError::UnsupportedCap);
-        }
         sketch.name = "Blind circular Pocket profile".into();
-        sketch.entities.push(mecha_domain::SketchEntity::new(
-            mecha_domain::SketchGeometry::Circle {
-                center_m: [local[0], local[1]],
-                radius_m: request.radius_m,
-            },
-        ));
+        let inverse =
+            crate::sketch_placement::RigidTransform::from_transform(&frame.transform)?.inverse();
+        for request in &requests {
+            let mut point = source_plane.map_point(request.center_m);
+            for i in 0..3 {
+                point[i] += source_plane.normal_unit[i] * (target.distance_m + OFFSET);
+            }
+            let local = inverse.transform_point(point);
+            if local[2].abs() > 1e-8 {
+                return Err(NativeTopologyError::UnsupportedCap);
+            }
+            sketch.entities.push(mecha_domain::SketchEntity::new(
+                mecha_domain::SketchGeometry::Circle {
+                    center_m: [local[0], local[1]],
+                    radius_m: request.radius_m,
+                },
+            ));
+        }
         let feature = crate::create_pocket_feature(
             &sketch,
-            format!("Blind hole Ø{:.3} mm", diameter_m * 1000.0),
+            if holes.len() == 1 {
+                format!("Blind hole Ø{:.3} mm", holes[0].1 * 1000.)
+            } else {
+                format!("Blind Pocket ({} holes)", holes.len())
+            },
             depth_m + OFFSET,
             target.id,
             Default::default(),

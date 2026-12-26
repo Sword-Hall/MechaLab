@@ -352,3 +352,28 @@ undo/redo and saved reopen, and rejects a later too-thin plate without
 publishing a partial batch.
 
 Additional convex regression: triangle, rotated rectangle and hexagon on a tilted/translated source plane, verified exact opening/floor radii, closed native shell, immutable original and exact native serialization. Diagonal-side escape, concave and slanted targets and repeat cuts are refused. The desktop hexagon exercises the same thickness-following, undo/redo, save/reopen and rollback checks as the rectangle.
+
+### Multiple disjoint blind circular cavities
+
+`ConvexPrismBlindCircles` accepts 1–16 requests on the same original
+convex prism cap. Each circle is proven inside the native polygon and
+every pair must have more than 0.01 mm between their disks, regardless of
+depth. The full set is checked before construction. Each cutter supplies
+its own exact circular entrance, cylinder and floor; all entrance wires
+are trimmed into the native cap at once. The original shape is immutable.
+The backend supports different cavity depths; the desktop workbench
+currently authors a single separate Pocket with a shared physical depth
+and multiple editable circle entities. **Add another blind circle** adds
+a row; the feature is created atomically, with one history entry. This
+uses existing cap support/profile identity and requires no schema change.
+Ordinary New Solid and non-cap Pocket still refuse disconnected profiles.
+Separate chained cut features, pre-cut base solids and mixed arbitrary
+profiles are not claimed supported.
+
+Kernel regression uses three distinct diameters/depths, verifies all
+native opening and floor rims and exact serialization, and refuses
+overlap, tangency, invalid floors, mismatched heights and invalid counts.
+The desktop regression authors two disjoint circles on a hexagonal
+plate, checks native floor picking at both centers and the untouched cap,
+rebuilds from 6 to 8 mm, tests undo/redo and save/reopen, and verifies
+that invalid thickness cannot partially publish any result.

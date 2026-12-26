@@ -426,6 +426,42 @@ pub fn validate_convex_prism_blind_circle_target(
     Ok(())
 }
 
+/// Preflight all cavities before constructing any topology. A common
+/// source-plane/height receipt and disjoint XY disks prove separation even
+/// when depths differ. Limit request count to bound native tessellation.
+pub fn validate_convex_prism_blind_circles_target(
+    catalog: &TopologyCatalog,
+    requests: &[ConvexPrismBlindCircleRequest],
+) -> Result<(), KernelError> {
+    let invalid = || {
+        KernelError::InvalidRequest(
+            "blind holes require 1–16 disjoint circles on the same original cap".into(),
+        )
+    };
+    if requests.is_empty() || requests.len() > 16 {
+        return Err(invalid());
+    }
+    let first = requests[0];
+    for (i, request) in requests.iter().enumerate() {
+        if request.source_plane != first.source_plane
+            || request.prism_height_m != first.prism_height_m
+        {
+            return Err(invalid());
+        }
+        validate_convex_prism_blind_circle_target(catalog, request)?;
+        for other in &requests[..i] {
+            let distance = (request.center_m[0] - other.center_m[0])
+                .hypot(request.center_m[1] - other.center_m[1]);
+            if !distance.is_finite() || distance <= request.radius_m + other.radius_m + 0.00001 {
+                return Err(KernelError::InvalidRequest(
+                    "blind circles must clear one another by more than 0.01 mm".into(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Shared analytic preflight for the direct tool and geometry backend.
 /// The target is deliberately restricted to six planar rectangular sides,
 /// eight distinct corners and twelve straight edges in the source basis.
