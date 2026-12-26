@@ -52,9 +52,12 @@ autocomplete classifier.
    selection within the inspected occurrence, including holes. A verified
    analytic planar face can now author a fixed body-local sketch datum
    with a selectable normal and outward offset. This is not a semantic
-   cap attachment and does not follow a thickness change. Shared results
+   cap attachment and does not follow a thickness change. A separate explicit
+   end-cap sketch supports direct Pocket thickness following for an unframed
+   global-XY New Solid with matching profile identity and unique occurrence.
+   Worker verifies current native cap before atomic publication. Shared results
    and non-rigid or stale selections are refused.
-   Next add stable feature-dependency remapping where
+   Next add broader stable feature-dependency remapping where
    provable, and demonstrate a revision-safe fillet/hole or other reliable
    native solid operation on a closed sketch.
 3. **Assembly review and solve:** accurate body/joint constraint-state

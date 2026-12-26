@@ -178,3 +178,32 @@ floor corners. The datum/sketch transaction survives undo and redo,
 the project and native sidecars reopen, and a stale transaction is refused.
 A translated twin sharing the generated asset, a missing rigid body,
 an edge selection and nonfinite offset all refuse datum creation.
+
+### Authored extrusion end-cap support (schema v16)
+
+The optional **Create sketch following end cap** action supports a narrow
+parametric workflow: the unique positive terminal face of a global-XY
+New Solid extrusion, a unique rigid occurrence, and an inward-facing sketch
+with at least 0.01 mm outward offset. The sketch stores the source feature,
+source sketch, profile signature, occurrence and offset, not a transient
+face index. Existing fixed datums migrate unchanged from v15; an authored
+cap sketch can only drive a direct Pocket of its supporting extrusion.
+The reference frame itself remains fixed for assembly consumers.
+
+The sketch resolver derives target-local Z from the current authored
+extrusion distance plus offset; its original in-plane coordinates are
+unchanged. The geometry worker independently verifies the positive analytic
+cap against the fresh upstream native B-rep before evaluating the Pocket.
+An unsupported profile identity, shared target, non-rigid transform,
+ambiguous/missing cap, stale geometry or mismatched cutter plane is refused.
+Whole-batch publication retains last-good results on failure. The viewport
+uses the same authored plane while editing the cap sketch. This is not
+general persistent naming or remapping of arbitrary Boolean-generated faces.
+Sources with authored frame attachments are not supported by this slice.
+
+Regression: the existing rotated 60 × 35 mm plate changes from 6 to 8 mm;
+the 12 × 8 mm recess remains open at Z=8 mm, with floor at Z=6 mm and
+unchanged XY corners. The top native face includes the inner opening wire.
+The old 6 mm B-rep must fail the new 8 mm cap check even when supplied with
+the analytically shifted plane. Undo/redo and saved reopen preserve the
+dependency; the original fixed-frame regression remains a separate control.

@@ -226,7 +226,7 @@ pub fn compute_feature_fingerprint(
         }),
     };
 
-    let payload = json!({
+    let mut payload = json!({
         "contract": FEATURE_EVALUATOR_VERSION,
         "feature_id": feature.id,
         "operation": feature.operation,
@@ -246,6 +246,9 @@ pub fn compute_feature_fingerprint(
             "brep_format": context.brep_format,
         },
     });
+    if let Some(support) = &sketch.extrusion_cap_support {
+        payload["extrusion_cap_support"] = json!(support);
+    }
     let bytes = serde_json::to_vec(&payload)?;
     Ok(sha256_hex(&bytes))
 }
@@ -450,12 +453,49 @@ pub enum FeatureEvaluationError {
     InvalidPocketTarget,
     #[error("pocket evaluation requires the target feature and its serialized BREP")]
     MissingPocketTarget,
+    #[error("The current native extrusion end cap does not match its authored support")]
+    InvalidCapSupport,
     #[error(transparent)]
     Extrude(#[from] ExtrudeFeatureEvaluationError),
     #[error(transparent)]
     Pocket(#[from] PocketEvaluationError),
     #[error(transparent)]
     Kernel(#[from] KernelError),
+}
+
+/// Verified unique analytic positive terminal cap of the explicitly supported
+/// global-XY New Solid. Native topology is examined, never display triangles.
+pub(crate) fn unique_positive_end_cap(
+    catalog: &mecha_geometry::topology::TopologyCatalog,
+    depth_m: f64,
+) -> Option<mecha_geometry::topology::TopologyAddress> {
+    use mecha_geometry::topology::{TopologyAddress, TopologyKind};
+    if !depth_m.is_finite() || depth_m <= 0.0 || catalog.shells.len() != 1 {
+        return None;
+    }
+    let shell = &catalog.shells[0];
+    // All vertices must remain within the authored extrusion's Z interval.
+    if shell
+        .vertices_m
+        .iter()
+        .any(|p| p[2] < -1e-8 || p[2] > depth_m + 1e-8)
+    {
+        return None;
+    }
+    let mut matches = shell.faces.iter().enumerate().filter(|(_, f)| {
+        f.planar_frame.is_some_and(|p| {
+            (p.normal_unit[2] - 1.0).abs() < 1e-9 && (p.origin_m[2] - depth_m).abs() < 1e-8
+        })
+    });
+    let (index, _) = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    Some(TopologyAddress {
+        shell: 0,
+        kind: TopologyKind::Face,
+        index: u32::try_from(index).ok()?,
+    })
 }
 
 /// Evaluate one immutable feature snapshot on a geometry worker. This function
@@ -474,7 +514,10 @@ pub fn evaluate_feature_snapshot(
     tessellation.validate()?;
     let solid: BackendShape = match snapshot.feature.operation {
         ExtrudeOperation::NewSolid => {
-            if snapshot.target_feature.is_some() || snapshot.target_brep.is_some() {
+            if snapshot.sketch.extrusion_cap_support.is_some()
+                || snapshot.target_feature.is_some()
+                || snapshot.target_brep.is_some()
+            {
                 return Err(FeatureEvaluationError::InvalidPocketTarget);
             }
             evaluate_extrude_on_plane(
@@ -500,6 +543,29 @@ pub fn evaluate_feature_snapshot(
                 return Err(FeatureEvaluationError::InvalidPocketTarget);
             }
             let target_solid = kernel.deserialize_shape(target_brep)?;
+            if let Some(support) = &snapshot.sketch.extrusion_cap_support {
+                if support.feature_id != target_feature_id
+                    || target_feature.operation != ExtrudeOperation::NewSolid
+                    || target_feature.source_sketch_id != support.source_sketch_id
+                    || target_feature.profile_signature_sha256 != support.profile_signature_sha256
+                    || target_feature.source_reference_frame_id.is_some()
+                    || !support.outside_offset_m.is_finite()
+                    || !(0.00001..=1.0).contains(&support.outside_offset_m)
+                    || (snapshot.plane.origin_m[2]
+                        - target_feature.distance_m
+                        - support.outside_offset_m)
+                        .abs()
+                        > 1e-8
+                    || (snapshot.plane.normal_unit[2] + 1.0).abs() > 1e-9
+                    || snapshot.feature.distance_m <= support.outside_offset_m
+                {
+                    return Err(FeatureEvaluationError::InvalidCapSupport);
+                }
+                let catalog = kernel.inspect_topology(&target_solid)?;
+                if unique_positive_end_cap(&catalog, target_feature.distance_m).is_none() {
+                    return Err(FeatureEvaluationError::InvalidCapSupport);
+                }
+            }
             evaluate_pocket_on_plane(
                 kernel,
                 &snapshot.sketch,

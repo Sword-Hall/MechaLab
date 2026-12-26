@@ -9,7 +9,7 @@ use mecha_application::geometry::{
     GeometryKernel, PlaneFrame3, SerializedShape, TessellationOptions,
 };
 use mecha_application::sketch_placement::{
-    RigidTransform, resolve_rigid_component_transform, resolve_sketch_plane,
+    RigidTransform, resolve_authored_sketch_plane, resolve_rigid_component_transform,
 };
 use mecha_application::{
     DocumentSession, FEATURE_EVALUATOR_VERSION, FeatureEvaluationOutput, FeatureEvaluationPlan,
@@ -400,8 +400,15 @@ impl FeatureBatch {
         let mut planes = HashMap::with_capacity(order.len());
         for &id in &order {
             let feature = features[&id];
-            let mut plane = resolve_sketch_plane(document, feature.source_reference_frame_id)
-                .map_err(|error| error.to_string())?;
+            let mut plane = resolve_authored_sketch_plane(
+                document,
+                document
+                    .sketches
+                    .iter()
+                    .find(|s| s.id == feature.source_sketch_id)
+                    .ok_or("Missing source sketch")?,
+            )
+            .map_err(|error| error.to_string())?;
             if id != root {
                 plane.origin_m = target_inverse.transform_point(plane.origin_m);
                 plane.x_axis_unit = target_inverse.transform_vector(plane.x_axis_unit);

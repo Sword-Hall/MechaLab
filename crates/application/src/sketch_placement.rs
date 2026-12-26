@@ -54,6 +54,10 @@ pub enum SketchPlacementError {
     InvalidRotation,
     #[error("resolved sketch plane is not a valid right-handed orthonormal frame")]
     InvalidPlaneFrame,
+    #[error(
+        "Extrusion cap support is no longer a unique global-XY New Solid end cap; review the attachment"
+    )]
+    InvalidCapSupport,
 }
 
 /// Resolve a body-local sketch to project coordinates, checking each link
@@ -77,6 +81,77 @@ pub fn resolve_sketch_plane(
         .ok_or(SketchPlacementError::MissingAttachment)?;
     resolve_rigid_component_transform(project, body.component_id)?
         .compose(RigidTransform::from_transform(&frame.transform)?)
+        .sketch_plane()
+        .to_kernel_frame()
+}
+
+/// Resolve authored sketch intent. A cap attachment is deliberately limited
+/// to the positive terminal cap of a global-XY extrusion and its direct Pocket.
+/// The base's current authored distance determines the local height. Actual
+/// native cap existence is checked by the geometry worker before subtraction.
+pub fn resolve_authored_sketch_plane(
+    project: &mecha_domain::ProjectDocument,
+    sketch: &mecha_domain::Sketch,
+) -> Result<mecha_geometry::PlaneFrame3, SketchPlacementError> {
+    let Some(support) = &sketch.extrusion_cap_support else {
+        return resolve_sketch_plane(project, sketch.reference_frame_id);
+    };
+    use mecha_domain::ExtrudeOperation;
+    let invalid = || SketchPlacementError::InvalidCapSupport;
+    let feature = project
+        .extrude_features
+        .iter()
+        .find(|f| {
+            f.id == support.feature_id
+                && f.operation == ExtrudeOperation::NewSolid
+                && f.source_sketch_id == support.source_sketch_id
+                && f.profile_signature_sha256 == support.profile_signature_sha256
+                && f.source_reference_frame_id.is_none()
+        })
+        .ok_or_else(invalid)?;
+    let source = project
+        .sketches
+        .iter()
+        .find(|s| s.id == feature.source_sketch_id)
+        .ok_or_else(invalid)?;
+    if source.reference_frame_id.is_some()
+        || source.extrusion_cap_support.is_some()
+        || !feature.distance_m.is_finite()
+        || feature.distance_m <= 0.0
+        || !support.outside_offset_m.is_finite()
+        || !(0.00001..=1.0).contains(&support.outside_offset_m)
+    {
+        return Err(invalid());
+    }
+    let asset = feature.result_geometry_asset_id.ok_or_else(invalid)?;
+    let mut occurrences = project
+        .components
+        .iter()
+        .filter(|c| c.geometry_asset_id == Some(asset));
+    if occurrences
+        .next()
+        .is_none_or(|c| c.id != support.occurrence_id)
+        || occurrences.next().is_some()
+    {
+        return Err(invalid());
+    }
+    let frame = project
+        .reference_frames
+        .iter()
+        .find(|f| Some(f.id) == sketch.reference_frame_id)
+        .ok_or_else(invalid)?;
+    let body = project
+        .bodies
+        .iter()
+        .find(|b| b.id == frame.body_id && b.component_id == support.occurrence_id)
+        .ok_or_else(invalid)?;
+    let mut local = RigidTransform::from_transform(&frame.transform)?;
+    if (local.transform_vector([0., 0., 1.])[2] + 1.0).abs() > 1e-9 {
+        return Err(invalid());
+    }
+    local.translation_m[2] = feature.distance_m + support.outside_offset_m;
+    resolve_rigid_component_transform(project, body.component_id)?
+        .compose(local)
         .sketch_plane()
         .to_kernel_frame()
 }

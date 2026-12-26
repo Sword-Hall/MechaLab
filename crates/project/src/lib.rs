@@ -1123,7 +1123,19 @@ fn migrate_v14_value(mut value: Value) -> Result<Value, ProjectError> {
     Ok(value)
 }
 
-/// Parse schema v1-v15 data and return a current schema-v15 in-memory project.
+/// Existing v15 sketches are fixed datums. Never infer a new dependency.
+fn migrate_v15_value(mut value: Value) -> Result<Value, ProjectError> {
+    let object = value.as_object_mut().ok_or_else(|| {
+        ProjectError::InvalidProject("schema v15 root must be an object".into())
+    })?;
+    if object.get("sketches").and_then(Value::as_array).is_some_and(|sketches| sketches.iter().any(|s|s.get("extrusion_cap_support").is_some())) {
+        return Err(ProjectError::InvalidProject("legacy sketch contains schema-v16 cap support".into()));
+    }
+    object.insert("schema_version".into(),Value::from(16));
+    Ok(value)
+}
+
+/// Parse schema v1-v16 data and return a current schema-v16 in-memory project.
 pub fn deserialize_project(contents: &str) -> Result<ProjectDocument, ProjectError> {
     let value: Value = serde_json::from_str(contents)?;
     let version = value
@@ -1158,6 +1170,7 @@ pub fn deserialize_project(contents: &str) -> Result<ProjectDocument, ProjectErr
         13 => value,
         14 => value,
         15 => value,
+        16 => value,
         other => {
             return Err(ProjectError::UnsupportedSchema {
                 found: u32::try_from(other).unwrap_or(u32::MAX),
@@ -1195,6 +1208,7 @@ pub fn deserialize_project(contents: &str) -> Result<ProjectDocument, ProjectErr
     } else {
         value
     };
+    let value = if version < 16 { migrate_v15_value(value)? } else { value };
     let project: ProjectDocument = serde_json::from_value(value)?;
     validate_project(&project)?;
     Ok(project)
@@ -1742,6 +1756,16 @@ pub fn validate_project(project: &ProjectDocument) -> Result<(), ProjectError> {
                 sketch.id, frame_id
             )));
         }
+        if let Some(support)=&sketch.extrusion_cap_support {
+            if sketch.reference_frame_id.is_none() || !support.outside_offset_m.is_finite()
+                || !(0.00001..=1.0).contains(&support.outside_offset_m)
+                || !project.extrude_features.iter().any(|f| f.id==support.feature_id)
+                || !is_sha256(&support.profile_signature_sha256)
+                || !component_ids.contains(&support.occurrence_id)
+            {
+                return Err(ProjectError::InvalidProject(format!("sketch {} has invalid extrusion cap support",sketch.id)));
+            }
+        }
         if sketch.entities.len() > MAX_SKETCH_RECORDS
             || sketch.constraints.len() > MAX_SKETCH_RECORDS
         {
@@ -1804,6 +1828,10 @@ pub fn validate_project(project: &ProjectDocument) -> Result<(), ProjectError> {
                 "extrude feature {} has a stale sketch reference-frame dependency",
                 feature.id
             )));
+        }
+        if let Some(support)=&sketch.extrusion_cap_support
+            && feature.operation != (ExtrudeOperation::Pocket {target_feature_id:support.feature_id}) {
+            return Err(ProjectError::InvalidProject(format!("cap sketch {} requires a direct Pocket of its supporting extrusion",sketch.id)));
         }
         if let ExtrudeOperation::Pocket { target_feature_id } = feature.operation {
             // Each feature must match its own sketch frame. Placed cutters
@@ -4069,6 +4097,18 @@ mod tests {
                 .is_empty()
         );
         validate_project(&project).expect("migrated schema v8 project validates");
+    }
+
+    #[test]
+    fn v15_fixed_sketches_migrate_without_inventing_cap_attachments() {
+        let mut doc=ProjectDocument::new("Legacy fixed sketch");
+        doc.sketches.push(mecha_domain::Sketch::new("XY",None));
+        let mut legacy=serde_json::to_value(&doc).unwrap();
+        legacy["schema_version"]=Value::from(15);
+        let loaded=deserialize_project(&legacy.to_string()).unwrap();
+        assert_eq!(loaded,doc);
+        legacy["sketches"][0]["extrusion_cap_support"]=Value::Null;
+        assert!(deserialize_project(&legacy.to_string()).is_err());
     }
 
     fn remove_schema_v14_v15_fields(value: &mut Value) {

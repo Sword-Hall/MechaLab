@@ -5,14 +5,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 pub const PROJECT_FORMAT: &str = "mechalab-project";
-pub const CURRENT_SCHEMA_VERSION: u32 = 15;
+pub const CURRENT_SCHEMA_VERSION: u32 = 16;
 
 /// A persistent project document. Schema v2 adds explicit geometry references
 /// and a rigid-body assembly graph; schema v9 adds native planar sketches,
 /// Schema v10 adds optional persistent native BREP objects; schema v11 adds
 /// persistent parametric extrusion feature records; schema v12 records the
 /// owning kernel independently from the native BREP serialization format;
-/// schema v13 enables persistent Pocket Boolean operations; schema v14 adds generated-geometry provenance; schema v15 separates generated assets from imported assets. Earlier schema
+/// schema v13 enables persistent Pocket Boolean operations; schema v14 adds generated-geometry provenance; schema v15 separates generated assets from imported assets; schema v16 adds authored extrusion cap support. Earlier schema
 /// migrations remain deterministic and preserve stable IDs.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -490,6 +490,19 @@ impl ReferenceFrame {
     }
 }
 
+/// Authored end-cap support for a direct Pocket of a positive global-XY
+/// New Solid extrusion. The frame supplies a fixed in-plane basis; the
+/// support supplies the current height, not a transient face index.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExtrusionCapSupport {
+    pub feature_id: Uuid,
+    pub source_sketch_id: Uuid,
+    pub profile_signature_sha256: String,
+    pub occurrence_id: Uuid,
+    pub outside_offset_m: f64,
+}
+
 /// A planar parametric sketch persisted in local SI coordinates.
 ///
 /// A missing reference frame means the global XY plane. A present frame ID
@@ -501,6 +514,8 @@ pub struct Sketch {
     pub name: String,
     #[serde(default)]
     pub reference_frame_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extrusion_cap_support: Option<ExtrusionCapSupport>,
     #[serde(default)]
     pub entities: Vec<SketchEntity>,
     #[serde(default)]
@@ -514,6 +529,7 @@ impl Sketch {
             id: Uuid::new_v4(),
             name: name.into(),
             reference_frame_id,
+            extrusion_cap_support: None,
             entities: Vec::new(),
             constraints: Vec::new(),
         }

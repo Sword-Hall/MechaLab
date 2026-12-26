@@ -2850,6 +2850,7 @@ impl MechaLabApp {
         }
         let id = sketch.id;
         let frame_id = frame.id;
+        let cap_target = sketch.extrusion_cap_support.as_ref().map(|s|s.feature_id);
         match self.session.execute_batch(vec![
             DocumentCommand::AddReferenceFrame { frame },
             DocumentCommand::AddSketch { sketch: Box::new(sketch), index: None },
@@ -2864,7 +2865,13 @@ impl MechaLabApp {
                 self.sketch_viewport_tool = SketchViewportTool::Select;
                 self.show_sketch_workbench = true;
                 self.show_extrude_workbench = false;
-                self.status = "Fixed face datum and sketch created; face changes do not update the datum.".into();
+                self.status = if let Some(target)=cap_target {
+                    self.extrude_source_sketch_id=Some(id);
+                    self.pocket_target=Some(target);
+                    "End-cap sketch created; direct Pocket follows extrusion thickness.".into()
+                } else {
+                    "Fixed face datum and sketch created; face changes do not update the datum.".into()
+                };
             }
             Err(error) => self.status = format!("Could not create face sketch: {error}"),
         }
@@ -2977,7 +2984,9 @@ impl MechaLabApp {
                         ui.separator();
                         ui.label(format!("{} constraints", sketch.constraints.len()));
                         ui.separator();
-                        ui.weak(if sketch.reference_frame_id.is_some() {
+                        ui.weak(if sketch.extrusion_cap_support.is_some() {
+                            "Follows extrusion end cap"
+                        } else if sketch.reference_frame_id.is_some() {
                             "Body-local plane"
                         } else {
                             "Global XY"
@@ -2987,6 +2996,12 @@ impl MechaLabApp {
                         }
                     });
                     ui.weak("Profile analysis is read-only and uses an endpoint tolerance of 0.0001 mm. It does not create or validate a solid.");
+                    if sketch.extrusion_cap_support.is_some() {
+                        match mecha_application::sketch_placement::resolve_authored_sketch_plane(&document, sketch) {
+                            Ok(_) => {ui.weak("Cap sketch is a direct Pocket only. The stored reference frame stays fixed.");}
+                            Err(e) => {ui.colored_label(Color32::YELLOW, e.to_string());}
+                        }
+                    }
                     ui.weak("Viewport: press Q for the cursor tool wheel; Esc or click outside to close.");
 
                     let current_profile_analysis = self.sketch_profile_analysis.as_ref().and_then(
@@ -4016,7 +4031,11 @@ impl MechaLabApp {
                 });
 
                 let features = &self.session.document().extrude_features;
-                if cfg!(feature = "truck-boolean") {
+                let cap_target=self.extrude_source_sketch_id.and_then(|id|self.session.document().sketches.iter().find(|s|s.id==id)).and_then(|s|s.extrusion_cap_support.as_ref()).map(|s|s.feature_id);
+                if let Some(target)=cap_target {
+                    self.pocket_target=Some(target);
+                    ui.weak("This end-cap sketch is restricted to a direct Pocket of its supporting extrusion.");
+                } else if cfg!(feature = "truck-boolean") {
                     let target = features
                         .iter()
                         .find(|item| Some(item.id) == self.pocket_target);
@@ -4044,6 +4063,7 @@ impl MechaLabApp {
                     .pocket_target
                     .is_none_or(|id| features.iter().any(|item| item.id == id));
                 let can_create = target_exists
+                    && (cap_target.is_none() || cfg!(feature="truck-boolean"))
                     && self.extrude_source_sketch_id.is_some()
                     && self.extrude_distance_mm.is_finite()
                     && self.extrude_distance_mm > 0.0
@@ -5296,6 +5316,18 @@ impl MechaLabApp {
         } else {
             None
         };
+        let cap_plane_invalid = self.viewport_scratch.selected_sketch.and_then(|id|
+            self.session.document().sketches.iter().find(|s|s.id==id))
+            .is_some_and(|s|s.extrusion_cap_support.is_some() &&
+                mecha_application::sketch_placement::resolve_authored_sketch_plane(self.session.document(),s).is_err());
+        if cap_plane_invalid {
+            self.viewport_camera.sketch_editing=false;
+            self.viewport_scratch.sketch_radial_menu_enabled=false;
+            self.viewport_scratch.selected_sketch=None;
+            self.viewport_scratch.sketch_preview=None;
+            self.viewport_scratch.sketch_drag_preview=None;
+            self.status="Cap attachment unresolved; viewport sketch editing disabled.".into();
+        }
         self.ensure_viewport_meshes();
         self.invalidate_stale_fit_correction();
         self.viewport_scratch.placement_preview = self.placement_editor.viewport_preview(
@@ -5340,7 +5372,7 @@ impl MechaLabApp {
             ui.ctx().request_repaint();
         }
 
-        if let Some(action) = self.viewport_scratch.pointer_sketch_radial_action.take() {
+        if let Some(action) = self.viewport_scratch.pointer_sketch_radial_action.take() && !cap_plane_invalid {
             self.viewport_scratch.pointer_workplane_click = None;
             match action {
                 viewport::SketchRadialAction::Select => {
@@ -5400,7 +5432,7 @@ impl MechaLabApp {
             self.viewport_scratch.sketch_drag_preview = None;
         }
 
-        if self.show_sketch_workbench
+        if self.show_sketch_workbench && !cap_plane_invalid
             && let Some(coordinates_m) = self.viewport_scratch.pointer_workplane_click.take()
         {
             if self.sketch_viewport_tool == SketchViewportTool::Select {
@@ -5431,7 +5463,7 @@ impl MechaLabApp {
             }
         }
 
-        if self.show_sketch_workbench
+        if self.show_sketch_workbench && !cap_plane_invalid
             && self.sketch_viewport_tool == SketchViewportTool::Select
             && let Some((start_m, end_m)) = self.viewport_scratch.pointer_workplane_drag_update
         {
@@ -5478,7 +5510,7 @@ impl MechaLabApp {
             }
         }
 
-        if self.show_sketch_workbench
+        if self.show_sketch_workbench && !cap_plane_invalid
             && self.sketch_viewport_tool == SketchViewportTool::Select
             && let Some((start_m, end_m)) = self.viewport_scratch.pointer_workplane_drag.take()
             && let Some(sketch_id) = self.sketch_selected_id

@@ -64,6 +64,10 @@ pub enum NativeTopologyError {
     MissingBody,
     #[error("Face offset must be finite and between 0 and 1000 mm")]
     InvalidOffset,
+    #[error(
+        "Follow cap is limited to the unique positive end cap of a global-XY New Solid, inward normal and outside offset at least 0.01 mm"
+    )]
+    UnsupportedCap,
     #[error(transparent)]
     Placement(#[from] crate::sketch_placement::SketchPlacementError),
     #[error(transparent)]
@@ -252,6 +256,45 @@ impl NativeTopologyReview {
             },
         );
         let sketch = Sketch::new("Face sketch (fixed datum)", Some(frame.id));
+        Ok((frame, sketch))
+    }
+
+    /// Author an explicit depth-following support, not a promise to remap
+    /// arbitrary native face indices after Boolean operations.
+    pub fn following_cap_sketch(
+        &self,
+        document: &ProjectDocument,
+        reference: &NativeTopologyReference,
+        occurrence: Uuid,
+        offset_m: f64,
+    ) -> Result<(mecha_domain::ReferenceFrame, mecha_domain::Sketch), NativeTopologyError> {
+        let (frame, mut sketch) =
+            self.fixed_face_sketch(document, reference, occurrence, true, offset_m)?;
+        let target = document
+            .extrude_features
+            .iter()
+            .find(|f| f.id == self.identity.feature_id)
+            .ok_or(NativeTopologyError::UnsupportedCap)?;
+        if target.operation != mecha_domain::ExtrudeOperation::NewSolid
+            || target.source_reference_frame_id.is_some()
+            || offset_m < 0.00001
+        {
+            return Err(NativeTopologyError::UnsupportedCap);
+        }
+        let address =
+            crate::feature_recompute::unique_positive_end_cap(&self.catalog, target.distance_m)
+                .ok_or(NativeTopologyError::UnsupportedCap)?;
+        if reference.address != address {
+            return Err(NativeTopologyError::UnsupportedCap);
+        }
+        sketch.extrusion_cap_support = Some(mecha_domain::ExtrusionCapSupport {
+            feature_id: target.id,
+            source_sketch_id: target.source_sketch_id,
+            profile_signature_sha256: target.profile_signature_sha256.clone(),
+            occurrence_id: occurrence,
+            outside_offset_m: offset_m,
+        });
+        sketch.name = "Sketch following extrusion end cap".into();
         Ok((frame, sketch))
     }
 

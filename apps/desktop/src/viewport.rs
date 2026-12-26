@@ -2463,9 +2463,13 @@ fn draw_internal(
     } else {
         Vec::new()
     };
-    let workplane = camera
+    let cap_workplane = scratch.selected_sketch.and_then(|id| project.sketches.iter().find(|s|s.id==id))
+        .filter(|s|s.extrusion_cap_support.is_some())
+        .and_then(|s| mecha_application::sketch_placement::resolve_authored_sketch_plane(project,s).ok())
+        .and_then(|p| WorkplaneFrame::from_axes(p.origin_m,p.x_axis_unit,p.y_axis_unit));
+    let workplane = cap_workplane.or_else(|| camera
         .active_workplane
-        .and_then(|id| reference_frame_workplane(project, &scratch.world_transform_cache, id))
+        .and_then(|id| reference_frame_workplane(project, &scratch.world_transform_cache, id)))
         .unwrap_or_else(WorkplaneFrame::ground_xy);
     if focus_workplane_requested {
         camera.pan = camera_pan_to_center_world_point(workplane.origin, center, scale, basis);

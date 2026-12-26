@@ -1891,7 +1891,8 @@ fn apply_command(
                 })?;
             let previous = std::mem::replace(&mut document.sketches[index], sketch.clone());
             let geometry_changed = previous.entities != sketch.entities
-                || previous.reference_frame_id != sketch.reference_frame_id;
+                || previous.reference_frame_id != sketch.reference_frame_id
+                || previous.extrusion_cap_support != sketch.extrusion_cap_support;
             let previous_features = document
                 .extrude_features
                 .iter()
