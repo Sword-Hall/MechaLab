@@ -480,7 +480,7 @@ impl NativeTopologyReview {
     }
 
     /// Author a separate, depth-following blind circular Pocket from an
-    /// isolated rectangular extrusion cap. Positive depth is measured from
+    /// isolated convex polygon extrusion cap. Positive depth is measured from
     /// the cap, not from the cutter's noncoincident outside start.
     pub fn blind_circle_feature_edit(
         &self,
@@ -520,14 +520,14 @@ impl NativeTopologyReview {
             document,
             target.source_reference_frame_id,
         )?;
-        let request = mecha_geometry::RectangularPrismBlindCircleRequest {
+        let request = mecha_geometry::ConvexPrismBlindCircleRequest {
             source_plane,
             prism_height_m: target.distance_m,
             center_m,
             radius_m: diameter_m * 0.5,
             depth_m,
         };
-        mecha_geometry::topology::validate_rectangular_prism_blind_circle_target(
+        mecha_geometry::topology::validate_convex_prism_blind_circle_target(
             &self.catalog,
             &request,
         )?;

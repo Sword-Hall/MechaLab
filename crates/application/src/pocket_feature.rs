@@ -142,7 +142,7 @@ pub fn evaluate_pocket_on_plane(
 
 /// The caller has already verified the authored terminal cap against the
 /// current native result. A single full-circle blind cut has an explicit
-/// constructive rectangular-prism path; never accept a failed curved Boolean.
+/// constructive convex-prism path; never accept a failed curved Boolean.
 pub(crate) fn evaluate_cap_pocket_on_plane(
     kernel: &dyn GeometryKernel,
     sketch: &Sketch,
@@ -169,10 +169,10 @@ pub(crate) fn evaluate_cap_pocket_on_plane(
     {
         if !kernel
             .descriptor()
-            .supports(KernelCapability::RectangularPrismBlindCircle)
+            .supports(KernelCapability::ConvexPrismBlindCircle)
         {
             return Err(KernelError::UnsupportedCapability(
-                KernelCapability::RectangularPrismBlindCircle,
+                KernelCapability::ConvexPrismBlindCircle,
             )
             .into());
         }
@@ -180,9 +180,9 @@ pub(crate) fn evaluate_cap_pocket_on_plane(
         let d = std::array::from_fn::<_, 3, _>(|i| c[i] - source_plane.origin_m[i]);
         let center = [source_plane.x_axis_unit, source_plane.y_axis_unit]
             .map(|axis| (0..3).map(|i| axis[i] * d[i]).sum());
-        return Ok(kernel.rectangular_prism_blind_circle(
+        return Ok(kernel.convex_prism_blind_circle(
             target_solid,
-            &mecha_geometry::RectangularPrismBlindCircleRequest {
+            &mecha_geometry::ConvexPrismBlindCircleRequest {
                 source_plane,
                 prism_height_m: target_feature.distance_m,
                 center_m: center,

@@ -305,17 +305,19 @@ Thickness 6→8 mm, same occurrence ID, undo/redo, saved B-rep reopening,
 duplicate hole, tangent/outside input, stale receipt and shared-profile
 refusals are exercised. No assembly body is added to either fixture.
 
-### Separate blind circular Pocket on a verified rectangular prism
+### Separate blind circular Pocket on a verified convex straight prism
 
-The generic curved Boolean limitation remains. A new explicit adapter
-capability, `RectangularPrismBlindCircle`, implements a constructive native
-cut for a straight rectangular prism aligned with its authored source-plane
-axes, without pre-existing cut geometry. The shared analytic topology
-preflight requires eight distinct box corners, twelve straight edges, six
-oriented planar sides and matches every face's vertices to its nominal
-plane. The circle must clear all sides and leave a floor (at least 0.01 mm
-nominal clearance/floor, minimum diameter 0.2 mm). A stale or unsupported
-shape is refused before modifying geometry.
+The generic curved Boolean limitation remains. The explicit adapter
+capability `ConvexPrismBlindCircle` extends the original rectangular-only
+`RectangularPrismBlindCircle` contract to straight, strictly convex polygon
+prisms (3–256 sides), without pre-existing cuts. Native topology preflight
+matches opposite cap vertices, verifies corresponding straight edges and
+each oriented planar side, and checks every other corner against every
+edge's inward half-plane. Circle containment is a signed distance to the
+actual sides, not an AABB. Slanted, concave, collinear, curved, previously cut
+and ambiguous prisms are refused. The circle must clear all sides and leave
+a floor (at least 0.01 mm nominal clearance/floor, minimum diameter 0.2 mm).
+The original rectangular-only capability still enforces its original scope.
 
 The worker deep-clones the validated target, constructs a circular cutter
 with exact rational arcs, trims only the positive cap with its reversed
@@ -348,3 +350,5 @@ checks actual opening versus floor by projected picking, changes plate
 thickness from 6 to 8 mm while preserving the 2 mm recess, exercises
 undo/redo and saved reopen, and rejects a later too-thin plate without
 publishing a partial batch.
+
+Additional convex regression: triangle, rotated rectangle and hexagon on a tilted/translated source plane, verified exact opening/floor radii, closed native shell, immutable original and exact native serialization. Diagonal-side escape, concave and slanted targets and repeat cuts are refused. The desktop hexagon exercises the same thickness-following, undo/redo, save/reopen and rollback checks as the rectangle.

@@ -5,9 +5,10 @@
 //! display meshes are generated separately through Truck's tessellator.
 
 use mecha_geometry::{
-    BackendId, BackendShape, BooleanOperation, ExtrudeRequest, GeometryKernel, KernelCapability,
-    KernelDescriptor, KernelError, PlaneFrame3, RectangularPrismBlindCircleRequest,
-    SerializedShape, ShapeValidation, TessellationOptions, TriangleMesh,
+    BackendId, BackendShape, BooleanOperation, ConvexPrismBlindCircleRequest, ExtrudeRequest,
+    GeometryKernel, KernelCapability, KernelDescriptor, KernelError, PlaneFrame3,
+    RectangularPrismBlindCircleRequest, SerializedShape, ShapeValidation, TessellationOptions,
+    TriangleMesh,
 };
 use truck_meshalgo::tessellation::{MeshableShape, MeshedShape};
 use truck_modeling::{Face, Point3, Solid, Vector3, Vertex, Wire, builder};
@@ -81,6 +82,7 @@ impl TruckKernel {
             KernelCapability::Extrusion,
             KernelCapability::PlacedExtrusion,
             KernelCapability::RectangularPrismBlindCircle,
+            KernelCapability::ConvexPrismBlindCircle,
             KernelCapability::ShapeValidation,
             KernelCapability::TopologyInspection,
             KernelCapability::Tessellation,
@@ -364,6 +366,20 @@ impl GeometryKernel for TruckKernel {
         mecha_geometry::topology::validate_rectangular_prism_blind_circle_target(
             &catalog, request,
         )?;
+        self.convex_prism_blind_circle(target, request)
+    }
+
+    fn convex_prism_blind_circle(
+        &self,
+        target: &BackendShape,
+        request: &ConvexPrismBlindCircleRequest,
+    ) -> Result<BackendShape, KernelError> {
+        request.validate()?;
+        if !self.validate_shape(target)?.is_valid {
+            return Err(KernelError::InvalidKernelResult);
+        }
+        let catalog = self.inspect_topology(target)?;
+        mecha_geometry::topology::validate_convex_prism_blind_circle_target(&catalog, request)?;
         let source = request.source_plane;
         let mut inward = source;
         for i in 0..3 {
@@ -1221,6 +1237,120 @@ mod tests {
                     .is_err()
             );
         }
+    }
+
+    #[test]
+    fn convex_prism_blind_circle_accepts_hexagon_and_rotated_rectangle_and_rejects_unsupported() {
+        let kernel = TruckKernel::new();
+        let angle = 0.7_f64;
+        let plane = PlaneFrame3 {
+            origin_m: [0.017, -0.011, 0.025],
+            x_axis_unit: [1., 0., 0.],
+            y_axis_unit: [0., angle.cos(), angle.sin()],
+            normal_unit: [0., -angle.sin(), angle.cos()],
+        };
+        let profile = |points: &[[f64; 2]]| ProfileLoop2d {
+            segments: (0..points.len())
+                .map(|i| ProfileSegment2d::Line {
+                    start_m: points[i],
+                    end_m: points[(i + 1) % points.len()],
+                })
+                .collect(),
+        };
+        let request = |points: &[[f64; 2]]| ExtrudeRequest {
+            outer_boundary: profile(points),
+            hole_boundaries: vec![],
+            distance_m: 0.006,
+            direction_unit: [0., 0., 1.],
+            linear_tolerance_m: 1e-7,
+        };
+        let hole = ConvexPrismBlindCircleRequest {
+            source_plane: plane,
+            prism_height_m: 0.006,
+            center_m: [0.03, 0.02],
+            radius_m: 0.002,
+            depth_m: 0.002,
+        };
+        let diamond = [[0.03, 0.], [0.06, 0.02], [0.03, 0.04], [0., 0.02]];
+        let hexagon = [
+            [0.005, 0.],
+            [0.055, 0.],
+            [0.06, 0.015],
+            [0.055, 0.035],
+            [0.005, 0.035],
+            [0., 0.015],
+        ];
+        let triangle = [[0., 0.], [0.06, 0.], [0.03, 0.06]];
+        for points in [diamond.as_slice(), hexagon.as_slice(), triangle.as_slice()] {
+            let target = kernel
+                .create_extrusion_on_plane(&request(points), &plane)
+                .unwrap();
+            let before = kernel.serialize_shape(&target).unwrap();
+            let result = kernel.convex_prism_blind_circle(&target, &hole).unwrap();
+            assert!(kernel.validate_shape(&result).unwrap().is_valid);
+            let catalog = kernel.inspect_topology(&result).unwrap();
+            let shell = &catalog.shells[0];
+            assert_eq!(shell.faces.len(), points.len() + 2 + 3);
+            assert!(shell.faces.iter().any(|f| f.wires.len() == 2
+                && f.planar_frame.is_some_and(|p| {
+                    (plane_coordinates(p.origin_m, plane)[2] - 0.006).abs() < 1e-8
+                })));
+            assert!(shell.faces.iter().any(|f| {
+                f.wires.len() == 1
+                    && f.wires[0].len() == 2
+                    && f.planar_frame.is_some_and(|p| {
+                        (plane_coordinates(p.origin_m, plane)[2] - 0.004).abs() < 1e-8
+                            && near3(p.normal_unit, plane.normal_unit)
+                    })
+            }));
+            for z in [0.006, 0.004] {
+                assert!(
+                    shell
+                        .edges
+                        .iter()
+                        .filter_map(|e| e.display_samples_m.as_ref())
+                        .filter(|s| s.iter().all(|p| {
+                            let q = plane_coordinates(*p, plane);
+                            (q[2] - z).abs() < 1e-8
+                                && ((q[0] - 0.03).hypot(q[1] - 0.02) - 0.002).abs() < 1e-9
+                        }))
+                        .count()
+                        >= 2
+                );
+            }
+            let bytes = kernel.serialize_shape(&result).unwrap();
+            let reopened = kernel.deserialize_shape(&bytes).unwrap();
+            assert_eq!(kernel.inspect_topology(&reopened).unwrap(), catalog);
+            assert_eq!(kernel.serialize_shape(&target).unwrap(), before);
+            // This point is inside the bounding rectangle but outside the
+            // diagonal side of each polygon.
+            let clipped = ConvexPrismBlindCircleRequest {
+                center_m: [0.001, 0.001],
+                ..hole
+            };
+            assert!(kernel.convex_prism_blind_circle(&target, &clipped).is_err());
+            assert!(
+                kernel
+                    .rectangular_prism_blind_circle(&target, &hole)
+                    .is_err()
+            );
+            assert!(kernel.convex_prism_blind_circle(&result, &hole).is_err());
+        }
+        let concave = [
+            [0., 0.],
+            [0.06, 0.],
+            [0.06, 0.04],
+            [0.03, 0.025],
+            [0., 0.04],
+        ];
+        let target = kernel
+            .create_extrusion_on_plane(&request(&concave), &plane)
+            .unwrap();
+        assert!(kernel.convex_prism_blind_circle(&target, &hole).is_err());
+        let mut tilted = request(&hexagon);
+        tilted.direction_unit = [0.6, 0., 0.8];
+        let slanted = kernel.create_extrusion_on_plane(&tilted, &plane).unwrap();
+        assert!(kernel.convex_prism_blind_circle(&slanted, &hole).is_err());
     }
 
     #[cfg(feature = "boolean-ops")]

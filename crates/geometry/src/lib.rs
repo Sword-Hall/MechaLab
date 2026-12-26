@@ -57,6 +57,7 @@ pub enum KernelCapability {
     BooleanIntersection,
     BooleanDifference,
     RectangularPrismBlindCircle,
+    ConvexPrismBlindCircle,
     ShapeValidation,
     TopologyInspection,
     Tessellation,
@@ -507,12 +508,12 @@ impl ShapeValidation {
     }
 }
 
-/// Exact interior blind circular recess in a proven rectangular prism.
+/// Exact interior blind circular recess in a proven straight convex prism.
 /// Coordinates are in the authored source-plane basis, with the entrance
 /// at positive end cap height. Implementations must verify the target
 /// geometry, non-contact with sides/bottom, and native output validity.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct RectangularPrismBlindCircleRequest {
+pub struct ConvexPrismBlindCircleRequest {
     pub source_plane: PlaneFrame3,
     pub prism_height_m: f64,
     pub center_m: [f64; 2],
@@ -520,7 +521,10 @@ pub struct RectangularPrismBlindCircleRequest {
     pub depth_m: f64,
 }
 
-impl RectangularPrismBlindCircleRequest {
+/// Original rectangular-only capability uses the same request coordinates.
+pub type RectangularPrismBlindCircleRequest = ConvexPrismBlindCircleRequest;
+
+impl ConvexPrismBlindCircleRequest {
     pub fn validate(&self) -> Result<(), KernelError> {
         self.source_plane.validate()?;
         if self.center_m.iter().any(|v| !v.is_finite())
@@ -580,6 +584,17 @@ pub trait GeometryKernel {
     ) -> Result<BackendShape, KernelError> {
         Err(KernelError::UnsupportedCapability(
             KernelCapability::RectangularPrismBlindCircle,
+        ))
+    }
+
+    /// Exact native cavity in a verified strictly convex straight prism.
+    fn convex_prism_blind_circle(
+        &self,
+        _target: &BackendShape,
+        _request: &ConvexPrismBlindCircleRequest,
+    ) -> Result<BackendShape, KernelError> {
+        Err(KernelError::UnsupportedCapability(
+            KernelCapability::ConvexPrismBlindCircle,
         ))
     }
 

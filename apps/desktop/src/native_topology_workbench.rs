@@ -653,7 +653,7 @@ impl NativeTopologyWorkbench {
                     }
                     if cfg!(feature="truck-boolean"){
                         ui.strong("Separate blind circular Pocket");
-                        ui.weak("Exact rectangular prism only, with an existing rigid body. Depth is measured below the selected terminal cap.");
+                        ui.weak("Exact straight convex polygon prism, with an existing rigid body. Depth is measured below the selected terminal cap.");
                         ui.add(egui::DragValue::new(&mut self.blind_depth_mm).prefix("Blind depth ").suffix(" mm").range(0.01..=1000.0));
                         if ui.add_enabled(!locked,egui::Button::new("Create blind circular Pocket")).clicked(){
                             match ready.review.reference(doc,address).and_then(|reference|
@@ -1390,10 +1390,34 @@ mod tests {
     #[cfg(feature = "truck-boolean")]
     #[test]
     fn direct_blind_circular_pocket_preserves_exact_floor_and_parametric_depth() {
+        exercise_blind_circular_pocket(&[
+            [0., 0.],
+            [0.06, 0.],
+            [0.06, 0.035],
+            [0., 0.035],
+            [0., 0.],
+        ]);
+    }
+
+    #[cfg(feature = "truck-boolean")]
+    #[test]
+    fn direct_blind_circle_on_hexagonal_plate_follows_thickness() {
+        exercise_blind_circular_pocket(&[
+            [0.005, 0.],
+            [0.055, 0.],
+            [0.06, 0.015],
+            [0.055, 0.035],
+            [0.005, 0.035],
+            [0., 0.015],
+            [0.005, 0.],
+        ]);
+    }
+
+    #[cfg(feature = "truck-boolean")]
+    fn exercise_blind_circular_pocket(points: &[[f64; 2]]) {
         let mut app = MechaLabApp::default();
         let ctx = egui::Context::default();
         let mut profile = Sketch::new("Blind circle plate", None);
-        let points = [[0., 0.], [0.06, 0.], [0.06, 0.035], [0., 0.035], [0., 0.]];
         profile.entities.extend(points.windows(2).map(|p| {
             SketchEntity::new(SketchGeometry::LineSegment {
                 start_m: p[0],

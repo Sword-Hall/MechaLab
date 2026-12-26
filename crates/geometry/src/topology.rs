@@ -2,7 +2,9 @@
 //! persistent names across recomputation. The application binds them to a
 //! verified immutable B-rep asset before presenting them as references.
 
-use crate::{KernelError, PlaneFrame3, RectangularPrismBlindCircleRequest};
+use crate::{
+    ConvexPrismBlindCircleRequest, KernelError, PlaneFrame3, RectangularPrismBlindCircleRequest,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
@@ -215,6 +217,215 @@ fn plane_coordinates(p: [f64; 3], plane: PlaneFrame3) -> [f64; 3] {
 fn near3(a: [f64; 3], b: [f64; 3]) -> bool {
     (0..3).all(|i| (a[i] - b[i]).abs() < 1e-8)
 }
+/// Verify a single, straight, strictly convex polygon extrusion using the
+/// native vertices, edge incidence and oriented planes. No mesh bounds or
+/// sampled curves participate. Every side must connect matching cap edges.
+pub fn validate_convex_prism_blind_circle_target(
+    catalog: &TopologyCatalog,
+    request: &ConvexPrismBlindCircleRequest,
+) -> Result<(), KernelError> {
+    use std::collections::HashSet;
+    const EPS: f64 = 1e-8;
+    const CLEARANCE: f64 = 1e-5;
+    request.validate()?;
+    catalog.validate()?;
+    let fail = || {
+        KernelError::InvalidRequest(
+        "blind circle requires a verified strictly convex straight polygon prism without existing cuts".into()
+    )
+    };
+    let [shell] = catalog.shells.as_slice() else {
+        return Err(fail());
+    };
+    let n = shell.vertices_m.len() / 2;
+    if !(3..=256).contains(&n)
+        || shell.vertices_m.len() != 2 * n
+        || shell.edges.len() != 3 * n
+        || shell.faces.len() != n + 2
+        || shell.edges.iter().any(|e| e.curve != CurveKind::Line)
+        || shell
+            .faces
+            .iter()
+            .any(|f| f.wires.len() != 1 || f.planar_frame.is_none())
+    {
+        return Err(fail());
+    }
+    let source = request.source_plane;
+    let height = request.prism_height_m;
+    let vertices = shell
+        .vertices_m
+        .iter()
+        .map(|p| plane_coordinates(*p, source))
+        .collect::<Vec<_>>();
+    if vertices.iter().flatten().any(|v| !v.is_finite()) {
+        return Err(fail());
+    }
+    let local_normal = |p: PlaneFrame3| {
+        [
+            dot3(p.normal_unit, source.x_axis_unit),
+            dot3(p.normal_unit, source.y_axis_unit),
+            dot3(p.normal_unit, source.normal_unit),
+        ]
+    };
+    let mut caps = [None, None];
+    for (i, f) in shell.faces.iter().enumerate() {
+        let p = f.planar_frame.ok_or_else(fail)?;
+        let normal = local_normal(p);
+        let origin = plane_coordinates(p.origin_m, source);
+        for (slot, (z, expected)) in [(0., [0., 0., -1.]), (height, [0., 0., 1.])]
+            .into_iter()
+            .enumerate()
+        {
+            if near3(normal, expected) && (origin[2] - z).abs() < EPS {
+                if f.wires[0].len() != n || caps[slot].replace(i).is_some() {
+                    return Err(fail());
+                }
+            }
+        }
+    }
+    let [Some(bottom), Some(top)] = caps else {
+        return Err(fail());
+    };
+    let cycle = |face: &TopologyFace| {
+        face.wires[0]
+            .iter()
+            .map(|e| {
+                let edge = &shell.edges[e.edge as usize];
+                edge.vertices[usize::from(!e.forward)] as usize
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut lower = cycle(&shell.faces[bottom]);
+    let upper = cycle(&shell.faces[top]);
+    let unique = |ids: &[usize]| ids.iter().copied().collect::<HashSet<_>>().len() == n;
+    if !unique(&lower)
+        || !unique(&upper)
+        || lower
+            .iter()
+            .any(|i| vertices[*i][2].abs() >= EPS || upper.contains(i))
+        || upper
+            .iter()
+            .any(|i| (vertices[*i][2] - height).abs() >= EPS)
+    {
+        return Err(fail());
+    }
+    let xy = |i: usize| [vertices[i][0], vertices[i][1]];
+    let mut paired = Vec::with_capacity(n);
+    for &i in &lower {
+        let a = xy(i);
+        let matches = upper
+            .iter()
+            .copied()
+            .filter(|j| {
+                let b = xy(*j);
+                (a[0] - b[0]).abs() < EPS && (a[1] - b[1]).abs() < EPS
+            })
+            .collect::<Vec<_>>();
+        if matches.len() != 1 || paired.contains(&matches[0]) {
+            return Err(fail());
+        }
+        paired.push(matches[0]);
+    }
+    // Canonical CCW order independent of native face/wire orientation.
+    let area2: f64 = (0..n)
+        .map(|i| {
+            let a = xy(lower[i]);
+            let b = xy(lower[(i + 1) % n]);
+            a[0] * b[1] - a[1] * b[0]
+        })
+        .sum();
+    if !area2.is_finite() || area2.abs() < EPS * EPS {
+        return Err(fail());
+    }
+    if area2 < 0. {
+        lower.reverse();
+        paired.reverse();
+    }
+    let mut sides = HashSet::new();
+    let edge_exists = |a: usize, b: usize| {
+        shell
+            .edges
+            .iter()
+            .filter(|e| {
+                let [u, v] = e.vertices.map(|x| x as usize);
+                (u == a && v == b) || (u == b && v == a)
+            })
+            .count()
+            == 1
+    };
+    for i in 0..n {
+        let j = (i + 1) % n;
+        let a = xy(lower[i]);
+        let b = xy(lower[j]);
+        let dx = b[0] - a[0];
+        let dy = b[1] - a[1];
+        let length = dx.hypot(dy);
+        if !length.is_finite() || length < CLEARANCE {
+            return Err(fail());
+        }
+        let inward = [-dy / length, dx / length];
+        let signed_distance = |p: [f64; 2]| inward[0] * (p[0] - a[0]) + inward[1] * (p[1] - a[1]);
+        // All other corners must be strictly inside each oriented edge.
+        // This rejects concavity, self-crossings, collinearity and duplicates.
+        if (0..n).any(|k| {
+            let d = signed_distance(xy(lower[k]));
+            k != i && k != j && (!d.is_finite() || d <= EPS)
+        }) {
+            return Err(fail());
+        }
+        let margin = signed_distance(request.center_m);
+        if !margin.is_finite() || margin <= request.radius_m + CLEARANCE {
+            return Err(KernelError::InvalidRequest(
+                "blind circle must clear all prism sides".into(),
+            ));
+        }
+        if !edge_exists(lower[i], lower[j])
+            || !edge_exists(paired[i], paired[j])
+            || !edge_exists(lower[i], paired[i])
+        {
+            return Err(fail());
+        }
+        let expected = HashSet::from([lower[i], lower[j], paired[i], paired[j]]);
+        let mut found = None;
+        for (idx, f) in shell.faces.iter().enumerate() {
+            if idx == bottom || idx == top || f.wires[0].len() != 4 {
+                continue;
+            }
+            if cycle(f).into_iter().collect::<HashSet<_>>() != expected {
+                continue;
+            }
+            let p = f.planar_frame.ok_or_else(fail)?;
+            let o = plane_coordinates(p.origin_m, source);
+            let d = signed_distance([o[0], o[1]]);
+            if !near3(local_normal(p), [-inward[0], -inward[1], 0.])
+                || !d.is_finite()
+                || d.abs() >= EPS
+            {
+                return Err(fail());
+            }
+            // A face must use the four perimeter edges, not diagonal links.
+            if f.wires[0].iter().any(|e| {
+                let [u, v] = shell.edges[e.edge as usize].vertices.map(|x| x as usize);
+                ![
+                    (lower[i], lower[j]),
+                    (paired[i], paired[j]),
+                    (lower[i], paired[i]),
+                    (lower[j], paired[j]),
+                ]
+                .iter()
+                .any(|&(a, b)| (u == a && v == b) || (u == b && v == a))
+            }) || found.replace(idx).is_some()
+            {
+                return Err(fail());
+            }
+        }
+        if !sides.insert(found.ok_or_else(fail)?) {
+            return Err(fail());
+        }
+    }
+    Ok(())
+}
+
 /// Shared analytic preflight for the direct tool and geometry backend.
 /// The target is deliberately restricted to six planar rectangular sides,
 /// eight distinct corners and twelve straight edges in the source basis.
