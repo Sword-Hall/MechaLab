@@ -11,6 +11,7 @@ mecha-geometry = { path = "../geometry" }
 mecha-geometry-truck = { path = "../geometry-truck", optional = true }
 mecha-import = { path = "../import" }
 mecha-kinematics = { path = "../kinematics" }
+nalgebra = { version = "0.33.3", default-features = false, features = ["std"] }
 mecha-project = { path = "../project" }
 mecha-simulation = { path = "../simulation", optional = true }
 serde.workspace = true

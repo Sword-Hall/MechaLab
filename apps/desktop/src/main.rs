@@ -4397,6 +4397,7 @@ impl MechaLabApp {
         let frames = document.reference_frames.clone();
         let joints = document.joints.clone();
         let mut create_body = None;
+        let mut select_review_component = None;
         let mut set_ground = None;
         let mut create_frame = None;
         let mut delete_frame = None;
@@ -4599,6 +4600,30 @@ impl MechaLabApp {
                                 ui.selectable_value(&mut self.assembly_joint_type, kind, label);
                             }
                         });
+                    if let (Some(a),Some(b))=(self.assembly_joint_body_a,self.assembly_joint_body_b){
+                        type MateSuggestions=Result<Vec<mecha_application::assembly_constraint_review::MateFrameCandidate>,String>;
+                        let key=egui::Id::unique(("assembly-mate-suggestion",self.session.session_id(),current_revision,a,b,format!("{:?}",self.assembly_joint_type),mating_tolerance.translation_m.to_bits(),mating_tolerance.angle_rad.to_bits()));
+                        let mut suggestions:Option<MateSuggestions>=ui.data_mut(|d|d.get_temp(key));
+                        if ui.add_enabled(a!=b,egui::Button::new("Suggest compatible mating frames")).clicked(){
+                            suggestions=Some(mecha_application::assembly_constraint_review::suggest_mate_frame_pairs(&document,a,b,self.assembly_joint_type,mating_tolerance).map_err(|e|e.to_string()));
+                            ui.data_mut(|d|d.insert_temp(key,suggestions.clone().unwrap()));
+                        }
+                        if let Some(result)=suggestions {match result{
+                            Ok(pairs) if pairs.is_empty()=>{ui.weak("No unused compatible frame pairs at this pose and tolerance.");}
+                            Ok(pairs)=>{
+                                ui.weak(format!("{} compatible pairs; review before creating a joint. No component moves.",pairs.len()));
+                                for pair in pairs.iter().take(5){
+                                    ui.horizontal_wrapped(|ui|{
+                                        ui.label(format!("{} ↔ {} · {:.4} mm",pair.frame_a_name,pair.frame_b_name,pair.translation_residual_m*1000.));
+                                        if let Some(angle)=pair.angular_residual_rad{ui.weak(format!("{:.3}°",angle.to_degrees()));}
+                                        if let Some(offset)=pair.axial_offset_m{ui.weak(format!("Axial {:.3} mm",offset*1000.));}
+                                        if ui.small_button("Use frames").clicked(){self.assembly_joint_frame_a=Some(pair.frame_a_id);self.assembly_joint_frame_b=Some(pair.frame_b_id);}
+                                    });
+                                }
+                            }
+                            Err(e)=>{ui.colored_label(Color32::LIGHT_RED,e);}
+                        }}
+                    }
                     ui.horizontal(|ui| {
                         ui.label("Joint name");
                         ui.text_edit_singleline(&mut self.assembly_joint_name);
@@ -4672,6 +4697,60 @@ impl MechaLabApp {
                     }
                 }
 
+                ui.separator();
+                ui.heading("Local spatial constraint review");
+                ui.weak("Geometry-aware infinitesimal DOF at the saved pose. Unlike nominal counts, this detects dependent joint equations and includes floating rigid-body motion. Limits, drives and contacts are not included.");
+                let review_key = egui::Id::unique(("assembly-spatial-rank", self.session.session_id(),current_revision,
+                    mating_tolerance.translation_m.to_bits(),mating_tolerance.angle_rad.to_bits()));
+                type RankReview = Result<mecha_application::assembly_constraint_review::AssemblyConstraintReview,String>;
+                let mut review:Option<RankReview>=ui.data_mut(|data|data.get_temp(review_key));
+                if ui.add_enabled(!bodies.is_empty()&&!self.busy,egui::Button::new("Analyze current spatial constraints")).clicked(){
+                    review=Some(mecha_application::assembly_constraint_review::review_assembly_constraints(&document,mating_tolerance).map_err(|e|e.to_string()));
+                    ui.data_mut(|data|data.insert_temp(review_key,review.clone().unwrap()));
+                }
+                if let Some(review)=review {
+                    use mecha_application::assembly_constraint_review::AssemblyBodyConstraintState as S;
+                    match review {
+                        Ok(report)=>{
+                            if let Some(dof)=report.total_dof {ui.strong(format!("Local spatial mobility: {dof} DOF"));}else{ui.colored_label(Color32::YELLOW,"Local mobility withheld for incompatible or numerically uncertain islands.");}
+                            for (i,group) in report.groups.iter().enumerate(){
+                                ui.group(|ui|{
+                                    ui.horizontal_wrapped(|ui|{
+                                        ui.strong(format!("Island {} · {} bodies",i+1,group.bodies.len()));
+                                        if group.floating{ui.colored_label(Color32::YELLOW,"Floating / no ground");}
+                                    });
+                                    if !group.incompatible_joint_ids.is_empty(){
+                                        for id in &group.incompatible_joint_ids{
+                                            let name=joints.iter().find(|j|j.id==*id).map(|j|j.name.as_str()).unwrap_or("Unknown mate");
+                                            ui.colored_label(Color32::LIGHT_RED,format!("Incompatible: {name}"));
+                                        }
+                                    }else if group.near_rank_threshold{ui.colored_label(Color32::YELLOW,"Near numerical rank threshold; review alignment before trusting mobility.");}
+                                    else if let (Some(rank),Some(dof),Some(dependent))=(group.rank,group.remaining_dof,group.dependent_equations){
+                                        ui.label(format!("{dof} DOF · rank {rank}/{} equations · {dependent} dependent equations",group.equation_count));
+                                    }
+                                    for body in &group.bodies{
+                                        ui.horizontal_wrapped(|ui|{
+                                            let (label,color)=match body.state{
+                                                S::Grounded=>("GROUNDED",Color32::LIGHT_GREEN),
+                                                S::Locked=>("LOCKED",Color32::LIGHT_GREEN),
+                                                S::Free=>("FREE",Color32::LIGHT_BLUE),
+                                                S::Mobile=>("MOBILE",Color32::YELLOW),
+                                                S::Violated=>("VIOLATED",Color32::LIGHT_RED),
+                                                S::NumericallyUncertain=>("UNCERTAIN",Color32::YELLOW),
+                                            };
+                                            ui.colored_label(color,label);
+                                            ui.label(&body.name);
+                                            if let Some(dof)=body.local_dof{ui.weak(format!("{dof} local DOF"));}
+                                            if ui.small_button("Select").clicked(){select_review_component=Some(body.component_id);}
+                                        });
+                                    }
+                                });
+                            }
+                            ui.weak("Per-body local DOF are projected twist dimensions, not independent coordinates to add together. Rank is not a guarantee of finite motion.");
+                        }
+                        Err(e)=>{ui.colored_label(Color32::LIGHT_RED,e);}
+                    }
+                }else{ui.weak("Run analysis for this revision and tolerance. Old results are not reused after an edit.");}
                 ui.separator();
                 ui.heading("Mating-frame compatibility");
                 ui.horizontal(|ui| {
@@ -4951,6 +5030,7 @@ impl MechaLabApp {
                 }
             });
 
+        if let Some(component_id)=select_review_component { self.selected_component=Some(component_id); }
         if let Some(component_id) = create_body {
             self.create_body_for_component(component_id);
         }

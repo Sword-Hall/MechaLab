@@ -74,9 +74,12 @@ autocomplete classifier.
    after exact native/source verification and analytic disk separation. General curved Boolean,
    multi-cut chains on pre-cut targets, fillets and broader stable dependency
    remapping remain.
-3. **Assembly review and solve:** accurate body/joint constraint-state
-   graphics, mate candidate preview, then general nonlinear position solve
-   with tested fixed/hinge/slide and closed-chain examples.
+3. **Assembly review and solve:** local spatial Jacobian rank and per-body
+   constraint states now distinguish floating, redundant, violated and
+   mobile/locked islands; authored-frame mate suggestions fill the joint
+   form without modifying geometry. Remaining gaps: persistent viewport
+   state overlay, CAD face/axis-derived mates and general nonlinear
+   position solve with fixed/hinge/slide and closed-chain examples.
 4. **Physical fit + motion release gate:** one non-user-owned synthetic
    board/enclosure and articulated robot fixture exercises import, sketch
    edit, recompute, assembly, verified geometry, simulation, sensor

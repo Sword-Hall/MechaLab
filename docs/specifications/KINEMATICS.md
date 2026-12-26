@@ -153,3 +153,46 @@ Models must not create a constraint solution, silently infer unspecified dimensi
 The tests cover a planar four-bar mobility count, joint freedom mapping, missing/multiple grounds, disconnected bodies, invalid joint references, unsupported planar joint types, both four-bar assembly branches, link-length closure residuals, impossible poses, and invalid dimensions/angles. Project-adapter tests cover nested transform composition, mating-frame translation/axis residuals, scaled rigid-body rejection, frame ownership, and non-mutating mobility reports. Correction tests cover grounded-body guards, fixed and prismatic alignment, preserved axial freedoms, leaf-body correction through a containing assembly, direct assembly-owned bodies, preserved descendant-local transforms, connected-joint impact reports, revision/tampering rejection, undo/redo, and ambiguous universal-axis rejection.
 
 Before adding a general loop solver, benchmark and compare a small position-constraint implementation against independently computed mechanisms, including a four-bar through toggle positions. Add analytic Jacobians or automatic differentiation only after the target mechanism set and numerical tolerances are specified. A CAD kernel is not a substitute for a constraint solver.
+
+## Local spatial constraint-state review
+
+The Assembly Workbench now provides **Analyze current spatial constraints**,
+separate from the existing nominal mobility count. It uses saved rigid
+component and mating-frame poses, grouping bodies by connected joint islands.
+In each compatible island the unknowns are independent world-space twists
+of ungrounded bodies (six per body). Constraint rows are the differentiated
+relative anchor positions and allowed orientation constraints: fixed (6),
+revolute/prismatic (5), cylindrical/universal (4), spherical (3).
+Axial translation rows account for rotation of the owning axis and the
+actual anchor lever arms. Translation columns are scaled by a characteristic
+length and rows normalized before SVD. A relative singular-value threshold
+of 1e-8 estimates rank; near-threshold results are marked uncertain rather
+than presented as confidently locked/mobile. The projection of the
+nullspace onto each body gives its local twist dimension, not a sum of
+independent generalized coordinates.
+
+The result reports remaining local spatial DOF, dependent equations,
+grounded/free/locked/mobile bodies, and floating islands. Incompatible
+mating-frame islands withhold rank and identify the offending joints
+while other islands are still evaluated. Limits, drives, contacts, masses
+and finite-motion feasibility remain outside this review. A straight
+four-bar toggle can have extra infinitesimal mobility without admitting
+additional finite motion. Analysis is bounded to 48 bodies and 128 joints,
+read-only, explicitly requested, and cached only for the current revision
+and tolerance in the workbench. Select a reported body to inspect it.
+
+**Suggest compatible mating frames** checks up to 1,024 pairs of existing
+authored frames on the selected two bodies for the selected joint type.
+It ranks compatible pairs by normalized geometric residual, omits already
+used frame pairs in either order, and shows translation, angular and
+permitted axial offset. Selecting a pair fills the existing joint form;
+it never mutates geometry or creates a joint until the user explicitly
+uses that form. No global constraint solve or CAD face-to-mate inference
+is claimed.
+
+Regressions: every supported joint type, a grounded locked body with
+duplicate constraints, floating fixed pair and isolated free body,
+incompatible island withholding, nonstraight closed four-bar (nominal
+spatial count -2, rank 17 of 20 rows, actual local mobility 1), straight
+toggle (rank 16, two instantaneous DOF), and candidate ranking with
+duplicate exclusion and unchanged source document.

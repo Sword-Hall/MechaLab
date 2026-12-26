@@ -29,6 +29,7 @@ pub mod native_topology;
 pub mod geometry_snap;
 pub mod inert_visual_glb;
 pub mod kinematics;
+pub mod assembly_constraint_review;
 pub mod mechasim_replay;
 pub mod motion_rehearsal;
 #[cfg(feature = "physics-3d")]
