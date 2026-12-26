@@ -65,7 +65,7 @@ pub enum NativeTopologyError {
     #[error("Face offset must be finite and between 0 and 1000 mm")]
     InvalidOffset,
     #[error(
-        "Follow cap is limited to the unique positive end cap of a global-XY New Solid, inward normal and outside offset at least 0.01 mm"
+        "Follow cap requires a unique positive New Solid end cap on a fixed source plane and outside offset at least 0.01 mm"
     )]
     UnsupportedCap,
     #[error(transparent)]
@@ -275,24 +275,49 @@ impl NativeTopologyReview {
             .iter()
             .find(|f| f.id == self.identity.feature_id)
             .ok_or(NativeTopologyError::UnsupportedCap)?;
-        if target.operation != mecha_domain::ExtrudeOperation::NewSolid
-            || target.source_reference_frame_id.is_some()
-            || offset_m < 0.00001
-        {
+        if target.operation != mecha_domain::ExtrudeOperation::NewSolid || offset_m < 0.00001 {
             return Err(NativeTopologyError::UnsupportedCap);
         }
-        let address =
-            crate::feature_recompute::unique_positive_end_cap(&self.catalog, target.distance_m)
-                .ok_or(NativeTopologyError::UnsupportedCap)?;
+        let source = document
+            .sketches
+            .iter()
+            .find(|s| {
+                s.id == target.source_sketch_id
+                    && s.reference_frame_id == target.source_reference_frame_id
+                    && s.extrusion_cap_support.is_none()
+            })
+            .ok_or(NativeTopologyError::UnsupportedCap)?;
+        let plane =
+            crate::sketch_placement::resolve_sketch_plane(document, source.reference_frame_id)?;
+        let address = crate::feature_recompute::unique_positive_end_cap(
+            &self.catalog,
+            plane,
+            target.distance_m,
+        )
+        .ok_or(NativeTopologyError::UnsupportedCap)?;
         if reference.address != address {
             return Err(NativeTopologyError::UnsupportedCap);
         }
+        let source_plane = if let Some(reference_frame_id) = source.reference_frame_id {
+            let native = crate::sketch_placement::RigidTransform::from_plane(plane)?;
+            Some(mecha_domain::ExtrusionCapSourcePlane {
+                reference_frame_id,
+                native_transform: mecha_domain::Transform {
+                    position_m: native.translation_m,
+                    rotation_xyzw: native.rotation_xyzw,
+                    scale: [1.; 3],
+                },
+            })
+        } else {
+            None
+        };
         sketch.extrusion_cap_support = Some(mecha_domain::ExtrusionCapSupport {
             feature_id: target.id,
             source_sketch_id: target.source_sketch_id,
             profile_signature_sha256: target.profile_signature_sha256.clone(),
             occurrence_id: occurrence,
             outside_offset_m: offset_m,
+            source_plane,
         });
         sketch.name = "Sketch following extrusion end cap".into();
         Ok((frame, sketch))

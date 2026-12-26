@@ -604,7 +604,7 @@ impl NativeTopologyWorkbench {
             if address.kind == TopologyKind::Face {
                 ui.separator();
                 ui.strong("Sketch on face");
-                ui.weak("Fixed datum follows the component only. For a positive XY extrusion end cap, choose inward normal and an outside offset of at least 0.01 mm to enable thickness following.");
+                ui.weak("Fixed datum follows the component only. For a positive extrusion end cap on a fixed source plane, choose inward normal and an outside offset of at least 0.01 mm to enable thickness following.");
                 ui.checkbox(&mut self.datum_inward, "Inward sketch normal (for cutting)");
                 ui.add(egui::DragValue::new(&mut self.datum_offset_mm).range(0.0..=1000.0).suffix(" mm outside face").speed(0.1));
                 if let Some(occurrence) = self.occurrence {
@@ -985,17 +985,23 @@ mod tests {
     #[cfg(feature = "truck-boolean")]
     #[test]
     fn verified_face_creates_fixed_datum_and_real_blind_recess() {
-        exercise_face_recess(false);
+        exercise_face_recess(false, false);
     }
 
     #[cfg(feature = "truck-boolean")]
     #[test]
     fn authored_end_cap_keeps_pocket_open_after_thickness_edit() {
-        exercise_face_recess(true);
+        exercise_face_recess(true, false);
     }
 
     #[cfg(feature = "truck-boolean")]
-    fn exercise_face_recess(follow: bool) {
+    #[test]
+    fn tilted_translated_source_cap_keeps_pocket_open_after_thickness_edit() {
+        exercise_face_recess(true, true);
+    }
+
+    #[cfg(feature = "truck-boolean")]
+    fn exercise_face_recess(follow: bool, tilted: bool) {
         use mecha_application::{
             create_pocket_feature,
             sketch_placement::{
@@ -1005,7 +1011,43 @@ mod tests {
         use mecha_domain::{AssemblyBody, Transform};
         let mut app = MechaLabApp::default();
         let ctx = egui::Context::default();
-        let mut profile = Sketch::new("60 x 35 plate", None);
+        let source_transform = if tilted {
+            let a = 0.35_f64;
+            Transform {
+                position_m: [0.017, -0.011, 0.025],
+                rotation_xyzw: [a.sin(), 0., 0., a.cos()],
+                scale: [1.; 3],
+            }
+        } else {
+            Transform::identity()
+        };
+        let native = RigidTransform::from_transform(&source_transform).unwrap();
+        let native_to_source = native.inverse();
+        let source_component = if tilted {
+            let component =
+                mecha_domain::Component::placeholder("Independent extrusion datum owner");
+            let body = AssemblyBody::new("Datum body", component.id, true);
+            let frame =
+                mecha_domain::ReferenceFrame::new("Tilted plane", body.id, source_transform);
+            let ids = (component.id, frame.id);
+            app.session
+                .execute_batch(
+                    vec![
+                        DocumentCommand::AddComponent {
+                            component,
+                            index: None,
+                        },
+                        DocumentCommand::AddAssemblyBody { body },
+                        DocumentCommand::AddReferenceFrame { frame },
+                    ],
+                    app.session.revision(),
+                )
+                .unwrap();
+            Some(ids)
+        } else {
+            None
+        };
+        let mut profile = Sketch::new("60 x 35 plate", source_component.map(|(_, id)| id));
         let pts = [[0., 0.], [0.06, 0.], [0.06, 0.035], [0., 0.035], [0., 0.]];
         profile.entities.extend(pts.windows(2).map(|p| {
             SketchEntity::new(SketchGeometry::LineSegment {
@@ -1071,7 +1113,7 @@ mod tests {
             .execute_batch(
                 vec![
                     DocumentCommand::AddAssemblyBody {
-                        body: AssemblyBody::new("Plate body", component.id, true),
+                        body: AssemblyBody::new("Plate body", component.id, !tilted),
                     },
                     DocumentCommand::SetComponentTransform {
                         component_id: component.id,
@@ -1090,6 +1132,18 @@ mod tests {
                 app.session.revision(),
             )
             .unwrap();
+        let placement = RigidTransform::from_transform(
+            &app.session
+                .document()
+                .components
+                .iter()
+                .find(|c| c.id == component.id)
+                .unwrap()
+                .transform,
+        )
+        .unwrap();
+        let world_to_source = native_to_source.compose(placement.inverse());
+        let world_normal = placement.transform_vector(native.transform_vector([0., 0., 1.]));
         let mut panel = NativeTopologyWorkbench::default();
         panel
             .request(
@@ -1107,7 +1161,8 @@ mod tests {
             .iter()
             .position(|f| {
                 f.planar_frame.is_some_and(|p| {
-                    p.normal_unit[2] > 0.999 && (p.origin_m[2] - 0.006).abs() < 1e-9
+                    native_to_source.transform_vector(p.normal_unit)[2] > 0.999
+                        && (native_to_source.transform_point(p.origin_m)[2] - 0.006).abs() < 1e-9
                 })
             })
             .unwrap();
@@ -1174,7 +1229,11 @@ mod tests {
             let bottom = ready.review.catalog().shells[0]
                 .faces
                 .iter()
-                .position(|f| f.planar_frame.is_some_and(|p| p.normal_unit[2] < -0.999))
+                .position(|f| {
+                    f.planar_frame.is_some_and(|p| {
+                        native_to_source.transform_vector(p.normal_unit)[2] < -0.999
+                    })
+                })
                 .unwrap();
             let bottom_ref = ready
                 .review
@@ -1225,7 +1284,7 @@ mod tests {
             [0.012, 0.009],
         ];
         let corners = corners.map(|p| {
-            let q = local.transform_point([p[0], p[1], 0.0062]);
+            let q = local.transform_point(native.transform_point([p[0], p[1], 0.0062]));
             assert!(q[2].abs() < 1e-9);
             [q[0], q[1]]
         });
@@ -1237,8 +1296,8 @@ mod tests {
         assert!(app.show_sketch_workbench);
         let after = app.session.document().clone();
         let plane = resolve_sketch_plane(&after, Some(frame_id)).unwrap();
-        assert!((plane.origin_m[2] - 0.0362).abs() < 1e-9);
-        assert!((plane.normal_unit[2] + 1.).abs() < 1e-9);
+        assert!((world_to_source.transform_point(plane.origin_m)[2] - 0.0062).abs() < 1e-9);
+        assert!((world_to_source.transform_vector(plane.normal_unit)[2] + 1.).abs() < 1e-9);
         app.session.undo(app.session.revision()).unwrap();
         assert_eq!(app.session.document(), &before);
         app.session.redo(app.session.revision()).unwrap();
@@ -1319,18 +1378,24 @@ mod tests {
             ] {
                 for z in [depth, depth - 0.002] {
                     assert!(
-                        shell.vertices_m.iter().any(|p| (p[0] - x).abs() < 1e-8
-                            && (p[1] - y).abs() < 1e-8
-                            && (p[2] - z).abs() < 1e-8),
+                        shell.vertices_m.iter().any(|p| {
+                            let q = native_to_source.transform_point(*p);
+                            (q[0] - x).abs() < 1e-8
+                                && (q[1] - y).abs() < 1e-8
+                                && (q[2] - z).abs() < 1e-8
+                        }),
                         "missing recess opening/floor vertex at {z}"
                     );
                 }
             }
             assert!(
                 shell.faces.iter().any(|f| f.wires.len() == 2
-                    && f.planar_frame.is_some_and(
-                        |p| (p.origin_m[2] - depth).abs() < 1e-8 && p.normal_unit[2] > 0.999
-                    )),
+                    && f.planar_frame.is_some_and(|p| (native_to_source
+                        .transform_point(p.origin_m)[2]
+                        - depth)
+                        .abs()
+                        < 1e-8
+                        && native_to_source.transform_vector(p.normal_unit)[2] > 0.999)),
                 "top cap must have a hole, not an enclosed void"
             );
         };
@@ -1392,7 +1457,10 @@ mod tests {
                 .unwrap()
                 .clone();
             let mut local_plane = local.inverse().sketch_plane().to_kernel_frame().unwrap();
-            local_plane.origin_m[2] = 0.0082;
+            let normal = native.transform_vector([0., 0., 1.]);
+            for i in 0..3 {
+                local_plane.origin_m[i] += 0.002 * normal[i];
+            }
             let snapshot = mecha_application::FeatureEvaluationSnapshot {
                 document_revision: app.session.revision(),
                 input_fingerprint_sha256: "a".repeat(64),
@@ -1442,11 +1510,23 @@ mod tests {
                 .profile_signature_sha256 = "b".repeat(64);
             assert!(resolve_authored_sketch_plane(&changed_profile, sketch).is_err());
             let moved = resolve_authored_sketch_plane(&dirty, sketch).unwrap();
-            assert!((moved.origin_m[2] - 0.0382).abs() < 1e-9);
-            assert!(
-                (moved.origin_m[0] - plane.origin_m[0]).abs() < 1e-9
-                    && (moved.origin_m[1] - plane.origin_m[1]).abs() < 1e-9
-            );
+            assert!((world_to_source.transform_point(moved.origin_m)[2] - 0.0082).abs() < 1e-9);
+            for i in 0..3 {
+                assert!(
+                    (moved.origin_m[i] - plane.origin_m[i] - 0.002 * world_normal[i]).abs() < 1e-9
+                );
+            }
+            if let Some((owner, _)) = source_component {
+                let mut altered = dirty.clone();
+                altered
+                    .components
+                    .iter_mut()
+                    .find(|c| c.id == owner)
+                    .unwrap()
+                    .transform
+                    .position_m[0] += 0.01;
+                assert!(resolve_authored_sketch_plane(&altered, sketch).is_err());
+            }
             // Raw frame, and therefore fixed-datum and assembly users, never moves.
             assert_eq!(resolve_sketch_plane(&dirty, Some(frame_id)).unwrap(), plane);
             assert!(
@@ -1501,7 +1581,7 @@ mod tests {
                     .unwrap(),
             )
             .unwrap();
-            assert!((p.origin_m[2] - 0.0382).abs() < 1e-9);
+            assert!((world_to_source.transform_point(p.origin_m)[2] - 0.0082).abs() < 1e-9);
             let id = reopened
                 .extrude_features
                 .iter()
@@ -1513,6 +1593,58 @@ mod tests {
                 mecha_project::load_project_generated_geometry_brep(&path, id).unwrap();
             NativeTopologyReview::inspect(&reopened, pocket_id, &native, &TruckKernel::new())
                 .unwrap();
+            if !tilted {
+                // A real v16 global-cap project still loads as the same v17
+                // project. A new framed receipt is not invented or accepted
+                // under the old version marker.
+                let mut legacy = serde_json::to_value(&reopened).unwrap();
+                legacy["schema_version"] = serde_json::json!(16);
+                assert_eq!(
+                    mecha_project::deserialize_project(&legacy.to_string()).unwrap(),
+                    reopened
+                );
+                let i = reopened
+                    .sketches
+                    .iter()
+                    .position(|s| s.id == sketch_id)
+                    .unwrap();
+                legacy["sketches"][i]["extrusion_cap_support"]["source_plane"] =
+                    serde_json::Value::Null;
+                assert!(mecha_project::deserialize_project(&legacy.to_string()).is_err());
+            }
+        }
+        if let Some((owner, _)) = source_component {
+            let prior = app.session.document().clone();
+            let mut transform = prior
+                .components
+                .iter()
+                .find(|c| c.id == owner)
+                .unwrap()
+                .transform
+                .clone();
+            transform.position_m[0] += 0.01;
+            app.session
+                .execute(
+                    DocumentCommand::SetComponentTransform {
+                        component_id: owner,
+                        transform,
+                    },
+                    app.session.revision(),
+                )
+                .unwrap();
+            let dirty = app.session.document().clone();
+            let mut service = crate::feature_worker::FeatureRecomputeService::start().unwrap();
+            assert!(
+                crate::feature_worker::FeatureBatch::start(&app.session, base_id, &mut service)
+                    .is_err()
+            );
+            assert_eq!(app.session.document(), &dirty);
+            assert_eq!(
+                dirty.generated_geometry_assets,
+                prior.generated_geometry_assets
+            );
+            app.session.undo(app.session.revision()).unwrap();
+            assert_eq!(app.session.document(), &prior);
         }
         std::fs::remove_dir_all(dir).unwrap();
     }

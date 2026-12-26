@@ -54,9 +54,7 @@ pub enum SketchPlacementError {
     InvalidRotation,
     #[error("resolved sketch plane is not a valid right-handed orthonormal frame")]
     InvalidPlaneFrame,
-    #[error(
-        "Extrusion cap support is no longer a unique global-XY New Solid end cap; review the attachment"
-    )]
+    #[error("Extrusion cap support or its source plane changed; review the attachment")]
     InvalidCapSupport,
 }
 
@@ -85,8 +83,38 @@ pub fn resolve_sketch_plane(
         .to_kernel_frame()
 }
 
+/// Source plane in the root native B-rep coordinate system. The existing
+/// root extrusion evaluator bakes this frame into its geometry.
+pub(crate) fn cap_source_plane(
+    support: &mecha_domain::ExtrusionCapSupport,
+    target: &mecha_domain::ExtrudeFeature,
+) -> Result<mecha_geometry::PlaneFrame3, SketchPlacementError> {
+    let invalid = || SketchPlacementError::InvalidCapSupport;
+    match &support.source_plane {
+        None if target.source_reference_frame_id.is_none() => {
+            Ok(mecha_geometry::PlaneFrame3::IDENTITY)
+        }
+        Some(receipt) if Some(receipt.reference_frame_id) == target.source_reference_frame_id => {
+            RigidTransform::from_transform(&receipt.native_transform)?
+                .sketch_plane()
+                .to_kernel_frame()
+        }
+        _ => Err(invalid()),
+    }
+}
+
+pub(crate) fn signed_plane_height(plane: mecha_geometry::PlaneFrame3, p: [f64; 3]) -> f64 {
+    (0..3)
+        .map(|i| (p[i] - plane.origin_m[i]) * plane.normal_unit[i])
+        .sum()
+}
+
+pub(crate) fn plane_axes_match(a: [f64; 3], b: [f64; 3]) -> bool {
+    (0..3).all(|i| (a[i] - b[i]).abs() <= 1e-8)
+}
+
 /// Resolve authored sketch intent. A cap attachment is deliberately limited
-/// to the positive terminal cap of a global-XY extrusion and its direct Pocket.
+/// to the positive terminal cap of a fixed-source-plane extrusion and its direct Pocket.
 /// The base's current authored distance determines the local height. Actual
 /// native cap existence is checked by the geometry worker before subtraction.
 pub fn resolve_authored_sketch_plane(
@@ -106,7 +134,6 @@ pub fn resolve_authored_sketch_plane(
                 && f.operation == ExtrudeOperation::NewSolid
                 && f.source_sketch_id == support.source_sketch_id
                 && f.profile_signature_sha256 == support.profile_signature_sha256
-                && f.source_reference_frame_id.is_none()
         })
         .ok_or_else(invalid)?;
     let source = project
@@ -114,12 +141,21 @@ pub fn resolve_authored_sketch_plane(
         .iter()
         .find(|s| s.id == feature.source_sketch_id)
         .ok_or_else(invalid)?;
-    if source.reference_frame_id.is_some()
+    if source.reference_frame_id != feature.source_reference_frame_id
         || source.extrusion_cap_support.is_some()
         || !feature.distance_m.is_finite()
         || feature.distance_m <= 0.0
         || !support.outside_offset_m.is_finite()
         || !(0.00001..=1.0).contains(&support.outside_offset_m)
+    {
+        return Err(invalid());
+    }
+    let native_source = cap_source_plane(support, feature)?;
+    let actual_source = resolve_sketch_plane(project, source.reference_frame_id)?;
+    if !plane_axes_match(native_source.origin_m, actual_source.origin_m)
+        || !plane_axes_match(native_source.x_axis_unit, actual_source.x_axis_unit)
+        || !plane_axes_match(native_source.y_axis_unit, actual_source.y_axis_unit)
+        || !plane_axes_match(native_source.normal_unit, actual_source.normal_unit)
     {
         return Err(invalid());
     }
@@ -146,10 +182,17 @@ pub fn resolve_authored_sketch_plane(
         .find(|b| b.id == frame.body_id && b.component_id == support.occurrence_id)
         .ok_or_else(invalid)?;
     let mut local = RigidTransform::from_transform(&frame.transform)?;
-    if (local.transform_vector([0., 0., 1.])[2] + 1.0).abs() > 1e-9 {
+    if !plane_axes_match(
+        local.transform_vector([0., 0., 1.]),
+        native_source.normal_unit.map(|n| -n),
+    ) {
         return Err(invalid());
     }
-    local.translation_m[2] = feature.distance_m + support.outside_offset_m;
+    let delta = feature.distance_m + support.outside_offset_m
+        - signed_plane_height(native_source, local.translation_m);
+    for i in 0..3 {
+        local.translation_m[i] += delta * native_source.normal_unit[i];
+    }
     resolve_rigid_component_transform(project, body.component_id)?
         .compose(local)
         .sketch_plane()

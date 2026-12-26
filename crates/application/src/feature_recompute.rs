@@ -464,27 +464,33 @@ pub enum FeatureEvaluationError {
 }
 
 /// Verified unique analytic positive terminal cap of the explicitly supported
-/// global-XY New Solid. Native topology is examined, never display triangles.
+/// fixed-source-plane New Solid. Native topology is examined, never display triangles.
 pub(crate) fn unique_positive_end_cap(
     catalog: &mecha_geometry::topology::TopologyCatalog,
+    source_plane: PlaneFrame3,
     depth_m: f64,
 ) -> Option<mecha_geometry::topology::TopologyAddress> {
+    use crate::sketch_placement::{plane_axes_match, signed_plane_height};
     use mecha_geometry::topology::{TopologyAddress, TopologyKind};
-    if !depth_m.is_finite() || depth_m <= 0.0 || catalog.shells.len() != 1 {
+    if source_plane.validate().is_err()
+        || !depth_m.is_finite()
+        || depth_m <= 0.0
+        || catalog.shells.len() != 1
+    {
         return None;
     }
     let shell = &catalog.shells[0];
     // All vertices must remain within the authored extrusion's Z interval.
-    if shell
-        .vertices_m
-        .iter()
-        .any(|p| p[2] < -1e-8 || p[2] > depth_m + 1e-8)
-    {
+    if shell.vertices_m.iter().any(|p| {
+        let h = signed_plane_height(source_plane, *p);
+        h < -1e-8 || h > depth_m + 1e-8
+    }) {
         return None;
     }
     let mut matches = shell.faces.iter().enumerate().filter(|(_, f)| {
         f.planar_frame.is_some_and(|p| {
-            (p.normal_unit[2] - 1.0).abs() < 1e-9 && (p.origin_m[2] - depth_m).abs() < 1e-8
+            plane_axes_match(p.normal_unit, source_plane.normal_unit)
+                && (signed_plane_height(source_plane, p.origin_m) - depth_m).abs() < 1e-8
         })
     });
     let (index, _) = matches.next()?;
@@ -544,25 +550,34 @@ pub fn evaluate_feature_snapshot(
             }
             let target_solid = kernel.deserialize_shape(target_brep)?;
             if let Some(support) = &snapshot.sketch.extrusion_cap_support {
+                use crate::sketch_placement::{
+                    cap_source_plane, plane_axes_match, signed_plane_height,
+                };
+                let source_plane = cap_source_plane(support, target_feature)
+                    .map_err(|_| FeatureEvaluationError::InvalidCapSupport)?;
                 if support.feature_id != target_feature_id
                     || target_feature.operation != ExtrudeOperation::NewSolid
                     || target_feature.source_sketch_id != support.source_sketch_id
                     || target_feature.profile_signature_sha256 != support.profile_signature_sha256
-                    || target_feature.source_reference_frame_id.is_some()
                     || !support.outside_offset_m.is_finite()
                     || !(0.00001..=1.0).contains(&support.outside_offset_m)
-                    || (snapshot.plane.origin_m[2]
+                    || (signed_plane_height(source_plane, snapshot.plane.origin_m)
                         - target_feature.distance_m
                         - support.outside_offset_m)
                         .abs()
                         > 1e-8
-                    || (snapshot.plane.normal_unit[2] + 1.0).abs() > 1e-9
+                    || !plane_axes_match(
+                        snapshot.plane.normal_unit,
+                        source_plane.normal_unit.map(|n| -n),
+                    )
                     || snapshot.feature.distance_m <= support.outside_offset_m
                 {
                     return Err(FeatureEvaluationError::InvalidCapSupport);
                 }
                 let catalog = kernel.inspect_topology(&target_solid)?;
-                if unique_positive_end_cap(&catalog, target_feature.distance_m).is_none() {
+                if unique_positive_end_cap(&catalog, source_plane, target_feature.distance_m)
+                    .is_none()
+                {
                     return Err(FeatureEvaluationError::InvalidCapSupport);
                 }
             }

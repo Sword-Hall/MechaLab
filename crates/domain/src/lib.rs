@@ -5,14 +5,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 pub const PROJECT_FORMAT: &str = "mechalab-project";
-pub const CURRENT_SCHEMA_VERSION: u32 = 16;
+pub const CURRENT_SCHEMA_VERSION: u32 = 17;
 
 /// A persistent project document. Schema v2 adds explicit geometry references
 /// and a rigid-body assembly graph; schema v9 adds native planar sketches,
 /// Schema v10 adds optional persistent native BREP objects; schema v11 adds
 /// persistent parametric extrusion feature records; schema v12 records the
 /// owning kernel independently from the native BREP serialization format;
-/// schema v13 enables persistent Pocket Boolean operations; schema v14 adds generated-geometry provenance; schema v15 separates generated assets from imported assets; schema v16 adds authored extrusion cap support. Earlier schema
+/// schema v13 enables persistent Pocket Boolean operations; schema v14 adds generated-geometry provenance; schema v15 separates generated assets from imported assets; schema v16 adds authored extrusion cap support; schema v17 records non-global extrusion source planes. Earlier schema
 /// migrations remain deterministic and preserve stable IDs.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -490,9 +490,18 @@ impl ReferenceFrame {
     }
 }
 
-/// Authored end-cap support for a direct Pocket of a positive global-XY
-/// New Solid extrusion. The frame supplies a fixed in-plane basis; the
-/// support supplies the current height, not a transient face index.
+/// Explicit native source-plane receipt for a framed extrusion. This slice
+/// permits thickness edits, but not reattachment or movement of this source
+/// plane. Native transforms are not component occurrence transforms.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExtrusionCapSourcePlane {
+    pub reference_frame_id: Uuid,
+    pub native_transform: Transform,
+}
+
+/// Authored end-cap support for a direct Pocket of a positive New Solid.
+/// The datum supplies a fixed in-plane basis, not a transient face index.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExtrusionCapSupport {
@@ -501,6 +510,9 @@ pub struct ExtrusionCapSupport {
     pub profile_signature_sha256: String,
     pub occurrence_id: Uuid,
     pub outside_offset_m: f64,
+    /// None is the original global-XY rule, including all v16 supports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_plane: Option<ExtrusionCapSourcePlane>,
 }
 
 /// A planar parametric sketch persisted in local SI coordinates.

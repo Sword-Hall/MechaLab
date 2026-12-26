@@ -53,8 +53,10 @@ autocomplete classifier.
    analytic planar face can now author a fixed body-local sketch datum
    with a selectable normal and outward offset. This is not a semantic
    cap attachment and does not follow a thickness change. A separate explicit
-   end-cap sketch supports direct Pocket thickness following for an unframed
-   global-XY New Solid with matching profile identity and unique occurrence.
+   end-cap sketch supports direct Pocket thickness following for global-XY
+   and rigid tilted/translated fixed-source-plane New Solid extrusions with
+   matching profile identity and unique occurrence. Moving the authored
+   source plane itself requires review; it is not silently remapped.
    Worker verifies current native cap before atomic publication. Shared results
    and non-rigid or stale selections are refused.
    Next add broader stable feature-dependency remapping where

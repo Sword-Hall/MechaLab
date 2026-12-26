@@ -207,3 +207,31 @@ unchanged XY corners. The top native face includes the inner opening wire.
 The old 6 mm B-rep must fail the new 8 mm cap check even when supplied with
 the analytically shifted plane. Undo/redo and saved reopen preserve the
 dependency; the original fixed-frame regression remains a separate control.
+
+### Tilted and translated extrusion end caps (schema v17)
+
+End-cap attachment also supports an extrusion authored on a rigid body-local
+source reference frame. The source plane is the frame baked into the root's
+native B-rep coordinate system, distinct from the generated occurrence's
+assembly placement. The new optional source-plane receipt records the source
+frame identity and exact rigid plane at selection. Legacy v16 cap sketches
+retain implicit global XY; ordinary fixed datums are unchanged.
+
+For thickness-only editing, the resolver shifts the original cutter plane
+along the recorded source normal, preserving its in-plane coordinates and
+inward orientation. The same signed plane-coordinate check verifies the
+actual positive cap and cutter placement in the worker before subtraction.
+The viewport and feature worker use the same resolved sketch plane. A moved,
+rotated, reattached or non-rigid source frame is deliberately refused rather
+than guessing how to remap the sketch. The old dependent Pocket/sketch must
+be removed or re-authored before rebuilding with the changed source plane;
+inspect the new face to create another attachment. This is still a direct
+Pocket, not general topology naming.
+
+Regression: a source plane translated (17, −11, 25) mm and tilted 0.7 rad
+about X, followed by an independently rotated and translated assembly
+occurrence. A 6-to-8 mm plate edit must preserve all four 12 × 8 mm opening
+and 2 mm floor corners in source-plane coordinates, with a real native inner
+wire on the end cap. Old native geometry, changed source-plane placement,
+and shared targets are negative controls. Save/reopen and undo/redo are
+checked, including migration of a v16 global cap.
