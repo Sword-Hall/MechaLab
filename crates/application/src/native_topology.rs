@@ -523,6 +523,58 @@ impl NativeTopologyReview {
         ),
         NativeTopologyError,
     > {
+        let independent = holes
+            .iter()
+            .map(|&(center, diameter)| (center, diameter, depth_m))
+            .collect::<Vec<_>>();
+        self.blind_circles_with_depths_feature_edit(
+            document,
+            reference,
+            occurrence,
+            &independent,
+            false,
+        )
+    }
+
+    /// Author a group with an explicit depth per source circle ID.
+    pub fn blind_circles_independent_depths_edit(
+        &self,
+        document: &ProjectDocument,
+        reference: &NativeTopologyReference,
+        occurrence: Uuid,
+        holes: &[([f64; 2], f64, f64)],
+    ) -> Result<
+        (
+            mecha_domain::ReferenceFrame,
+            mecha_domain::Sketch,
+            mecha_domain::ExtrudeFeature,
+        ),
+        NativeTopologyError,
+    > {
+        self.blind_circles_with_depths_feature_edit(
+            document,
+            reference,
+            occurrence,
+            holes,
+            holes.len() > 1,
+        )
+    }
+
+    fn blind_circles_with_depths_feature_edit(
+        &self,
+        document: &ProjectDocument,
+        reference: &NativeTopologyReference,
+        occurrence: Uuid,
+        holes: &[([f64; 2], f64, f64)],
+        individual: bool,
+    ) -> Result<
+        (
+            mecha_domain::ReferenceFrame,
+            mecha_domain::Sketch,
+            mecha_domain::ExtrudeFeature,
+        ),
+        NativeTopologyError,
+    > {
         const OFFSET: f64 = 0.0002;
         let (frame, mut sketch) =
             self.following_cap_sketch(document, reference, occurrence, OFFSET)?;
@@ -548,7 +600,7 @@ impl NativeTopologyReview {
         let requests = holes
             .iter()
             .map(
-                |&(center_m, diameter_m)| mecha_geometry::ConvexPrismBlindCircleRequest {
+                |&(center_m, diameter_m, depth_m)| mecha_geometry::ConvexPrismBlindCircleRequest {
                     source_plane,
                     prism_height_m: target.distance_m,
                     center_m,
@@ -580,18 +632,34 @@ impl NativeTopologyReview {
                 },
             ));
         }
-        let feature = crate::create_pocket_feature(
+        let mut feature = crate::create_pocket_feature(
             &sketch,
             if holes.len() == 1 {
                 format!("Blind hole Ø{:.3} mm", holes[0].1 * 1000.)
             } else {
                 format!("Blind Pocket ({} holes)", holes.len())
             },
-            depth_m + OFFSET,
+            requests.iter().map(|r| r.depth_m).fold(0., f64::max) + OFFSET,
             target.id,
             Default::default(),
         )
         .map_err(|e| NativeTopologyError::HoleEdit(e.to_string()))?;
+        if individual {
+            feature.blind_circle_depths = sketch
+                .entities
+                .iter()
+                .zip(requests.iter())
+                .map(|(e, r)| mecha_domain::BlindCircleDepth {
+                    entity_id: e.id,
+                    depth_m: r.depth_m,
+                })
+                .collect();
+            if !feature.valid_blind_circle_depths(&sketch) {
+                return Err(NativeTopologyError::HoleEdit(
+                    "invalid per-circle depth mapping".into(),
+                ));
+            }
+        }
         Ok((frame, sketch, feature))
     }
 

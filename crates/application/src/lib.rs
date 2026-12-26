@@ -1040,6 +1040,7 @@ fn extrude_definition_changed(previous: &ExtrudeFeature, next: &ExtrudeFeature) 
         || previous.profile_entity_ids != next.profile_entity_ids
         || previous.profile_signature_sha256 != next.profile_signature_sha256
         || previous.distance_m != next.distance_m
+        || previous.blind_circle_depths != next.blind_circle_depths
         || previous.direction != next.direction
         || previous.operation != next.operation
 }
@@ -1050,6 +1051,7 @@ fn profile_entity_references_valid(sketch: &Sketch, feature: &ExtrudeFeature) ->
             entity.id == *entity_id
                 && !entity.construction
                 && !matches!(&entity.geometry, mecha_domain::SketchGeometry::Point { .. })
+                && (feature.blind_circle_depths.is_empty() || matches!(entity.geometry, mecha_domain::SketchGeometry::Circle { .. }))
         })
     })
 }

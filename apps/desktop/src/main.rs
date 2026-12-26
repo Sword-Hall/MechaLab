@@ -4220,6 +4220,29 @@ impl MechaLabApp {
                             inspect_feature_id = Some(feature.id);
                         }
                         let can_edit = !self.busy && self.pending_reconciliation.is_none();
+                        let cap_sketch=self.session.document().sketches.iter().find(|s|s.id==feature.source_sketch_id && s.extrusion_cap_support.is_some());
+                        if !feature.blind_circle_depths.is_empty() {
+                            ui.weak("Independent physical blind depths (mm)");
+                            if let Some(sketch)=cap_sketch {
+                                let offset=sketch.extrusion_cap_support.as_ref().unwrap().outside_offset_m;
+                                for (i, depth) in feature.blind_circle_depths.iter().enumerate() {
+                                    ui.horizontal(|ui| {
+                                        let key=egui::Id::unique(("circle-depth",self.session.session_id(),feature.id,depth.entity_id,depth.depth_m.to_bits()));
+                                        let mut mm=ui.data_mut(|d|d.get_temp::<f64>(key)).unwrap_or(depth.depth_m*1000.);
+                                        let label=sketch.entities.iter().find(|e|e.id==depth.entity_id).and_then(|e|match e.geometry { mecha_domain::SketchGeometry::Circle{center_m,radius_m}=>Some(format!("Hole {}  Ø{:.2} @ {:.2}, {:.2}",i+1,radius_m*2000.,center_m[0]*1000.,center_m[1]*1000.)),_=>None }).unwrap_or_else(||format!("Hole {}",i+1));
+                                        ui.label(label);
+                                        ui.add_enabled(can_edit,egui::DragValue::new(&mut mm).range(0.01..=1000.).suffix(" mm"));
+                                        let changed=(mm*0.001-depth.depth_m).abs()>1e-12;
+                                        if ui.add_enabled(can_edit && changed && mm.is_finite() && mm>=0.01,egui::Button::new("Apply")).clicked() {
+                                            let mut edited=feature.clone();
+                                            if edited.set_blind_circle_depth_m(depth.entity_id,mm*0.001,offset) {depth_edit=Some(edited);}
+                                            ui.data_mut(|d|d.remove::<f64>(key));
+                                        } else if changed {ui.data_mut(|d|d.insert_temp(key,mm));}
+                                    });
+                                }
+                                if ui.add_enabled(can_edit,egui::Button::new("Edit source sketch")).clicked(){edit_source_sketch=Some(feature.source_sketch_id);}
+                            }
+                        } else {
                         ui.horizontal(|ui| {
                             // The draft belongs to this feature, not to the
                             // new-feature form or another row in the history.
@@ -4264,6 +4287,19 @@ impl MechaLabApp {
                                 edit_source_sketch = Some(feature.source_sketch_id);
                             }
                         });
+                            if let Some(sketch)=cap_sketch
+                                && (2..=16).contains(&feature.profile_entity_ids.len())
+                                && sketch.entities.iter().filter(|e|!e.construction).all(|e|matches!(e.geometry,mecha_domain::SketchGeometry::Circle{..}))
+                                && mecha_application::analyze_sketch_profiles(sketch,Default::default()).is_ok_and(|a|a.has_valid_region_topology() && a.loops.len()==feature.profile_entity_ids.len() && a.loops.iter().all(|p|p.role==mecha_application::ProfileLoopRole::OuterBoundary))
+                            {
+                                let depth=feature.distance_m-sketch.extrusion_cap_support.as_ref().unwrap().outside_offset_m;
+                                if ui.add_enabled(can_edit && depth>=0.00001,egui::Button::new("Use individual hole depths")).clicked(){
+                                    let mut edited=feature.clone();
+                                    edited.blind_circle_depths=feature.profile_entity_ids.iter().map(|id|mecha_domain::BlindCircleDepth{entity_id:*id,depth_m:depth}).collect();
+                                    depth_edit=Some(edited);
+                                }
+                            }
+                        }
                         if let Some(error) = &feature.last_error {
                             ui.colored_label(Color32::LIGHT_RED, error);
                         }

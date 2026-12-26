@@ -144,6 +144,9 @@ pub fn evaluate_pocket_on_plane(
     tolerance: SketchProfileTolerance,
 ) -> Result<BackendShape, PocketEvaluationError> {
     plane.validate()?;
+    if !feature.blind_circle_depths.is_empty() {
+        return Err(PocketEvaluationError::InvalidFeatureReferences);
+    }
     let request = validated_pocket_cutter_request(sketch, feature, target_feature, tolerance)?;
     let cutter_solid = kernel.create_extrusion_on_plane(&request, plane)?;
     Ok(subtract_pocket_volume(kernel, target_solid, &cutter_solid)?)
@@ -164,6 +167,9 @@ pub(crate) fn evaluate_cap_pocket_on_plane(
     tolerance: SketchProfileTolerance,
 ) -> Result<BackendShape, PocketEvaluationError> {
     plane.validate()?;
+    if !feature.valid_blind_circle_depths(sketch) {
+        return Err(PocketEvaluationError::InvalidFeatureReferences);
+    }
     // Multiple disjoint circle profiles have no single cutter solid. They
     // are supported only by this explicitly qualified cap operation.
     let circles = sketch
@@ -204,11 +210,16 @@ pub(crate) fn evaluate_cap_pocket_on_plane(
                     center_m: [source_plane.x_axis_unit, source_plane.y_axis_unit]
                         .map(|axis| (0..3).map(|i| axis[i] * d[i]).sum()),
                     radius_m,
-                    depth_m: feature.distance_m - outside_offset_m,
+                    depth_m: feature
+                        .blind_circle_depth_m(e.id, outside_offset_m)
+                        .unwrap_or(f64::NAN),
                 }
             })
             .collect::<Vec<_>>();
         return Ok(kernel.convex_prism_blind_circles(target_solid, &holes)?);
+    }
+    if !feature.blind_circle_depths.is_empty() {
+        return Err(PocketEvaluationError::ProfileChanged);
     }
     let request = validated_pocket_cutter_request(sketch, feature, target_feature, tolerance)?;
     if request.hole_boundaries.is_empty()

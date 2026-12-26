@@ -249,6 +249,9 @@ pub fn compute_feature_fingerprint(
     if let Some(support) = &sketch.extrusion_cap_support {
         payload["extrusion_cap_support"] = json!(support);
     }
+    if !feature.blind_circle_depths.is_empty() {
+        payload["blind_circle_depths"] = json!(feature.blind_circle_depths);
+    }
     let bytes = serde_json::to_vec(&payload)?;
     Ok(sha256_hex(&bytes))
 }
@@ -519,6 +522,9 @@ pub fn evaluate_feature_snapshot(
         return Err(FeatureEvaluationError::InvalidFingerprint);
     }
     snapshot.plane.validate()?;
+    if !snapshot.feature.valid_blind_circle_depths(&snapshot.sketch) {
+        return Err(FeatureEvaluationError::InvalidCapSupport);
+    }
     tessellation.validate()?;
     let solid: BackendShape = match snapshot.feature.operation {
         ExtrudeOperation::NewSolid => {

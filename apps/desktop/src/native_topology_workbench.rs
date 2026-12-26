@@ -383,7 +383,7 @@ pub(crate) struct NativeTopologyWorkbench {
     hole_center_mm: [f64; 2],
     hole_diameter_mm: f64,
     blind_depth_mm: f64,
-    extra_blind_holes_mm: Vec<([f64; 2], f64)>,
+    extra_blind_holes_mm: Vec<([f64; 2], f64, f64)>,
 }
 
 impl Key {
@@ -655,27 +655,28 @@ impl NativeTopologyWorkbench {
                     }
                     if cfg!(feature="truck-boolean"){
                         ui.strong("Separate blind circular Pocket");
-                        ui.weak("Exact straight convex polygon prism, with an existing rigid body. All circles share the depth measured below the selected terminal cap.");
+                        ui.weak("Exact straight convex polygon prism, with an existing rigid body. Each circle has its own depth measured below the selected terminal cap.");
                         ui.add(egui::DragValue::new(&mut self.blind_depth_mm).prefix("Blind depth ").suffix(" mm").range(0.01..=1000.0));
                         let mut remove = None;
-                        for (i,(center,diameter)) in self.extra_blind_holes_mm.iter_mut().enumerate() {
+                        for (i,(center,diameter,depth)) in self.extra_blind_holes_mm.iter_mut().enumerate() {
                             ui.horizontal(|ui| {
                                 ui.label(format!("Hole {}",i+2));
                                 ui.add(egui::DragValue::new(&mut center[0]).prefix("X ").suffix(" mm"));
                                 ui.add(egui::DragValue::new(&mut center[1]).prefix("Y ").suffix(" mm"));
                                 ui.add(egui::DragValue::new(diameter).prefix("Ø ").suffix(" mm").range(0.2..=2000.));
+                                ui.add(egui::DragValue::new(depth).prefix("Depth ").suffix(" mm").range(0.01..=1000.));
                                 if ui.button("Remove").clicked(){remove=Some(i);}
                             });
                         }
                         if let Some(i)=remove{self.extra_blind_holes_mm.remove(i);}
                         if ui.add_enabled(!locked && self.extra_blind_holes_mm.len()<15,egui::Button::new("Add another blind circle")).clicked(){
-                            let last=self.extra_blind_holes_mm.last().copied().unwrap_or((self.hole_center_mm,self.hole_diameter_mm));
-                            self.extra_blind_holes_mm.push(([last.0[0]+last.1+1.,last.0[1]],last.1));
+                            let last=self.extra_blind_holes_mm.last().copied().unwrap_or((self.hole_center_mm,self.hole_diameter_mm,self.blind_depth_mm));
+                            self.extra_blind_holes_mm.push(([last.0[0]+last.1+1.,last.0[1]],last.1,last.2));
                         }
                         if ui.add_enabled(!locked,egui::Button::new("Create blind circular Pocket")).clicked(){
-                            let holes=std::iter::once((self.hole_center_mm,self.hole_diameter_mm)).chain(self.extra_blind_holes_mm.iter().copied()).map(|(center,diameter)|(center.map(|v|v*0.001),diameter*0.001)).collect::<Vec<_>>();
+                            let holes=std::iter::once((self.hole_center_mm,self.hole_diameter_mm,self.blind_depth_mm)).chain(self.extra_blind_holes_mm.iter().copied()).map(|(center,diameter,depth)|(center.map(|v|v*0.001),diameter*0.001,depth*0.001)).collect::<Vec<_>>();
                             match ready.review.reference(doc,address).and_then(|reference|
-                                ready.review.blind_circles_feature_edit(doc,&reference,occurrence,&holes,self.blind_depth_mm*0.001)){
+                                ready.review.blind_circles_independent_depths_edit(doc,&reference,occurrence,&holes)){
                                 Ok((frame,sketch,feature))=>draft=Some(NativeTopologyAction::BlindHole{revision:ready.key.revision,frame,sketch,feature}),
                                 Err(e)=>self.error=Some(e.to_string()),
                             }
@@ -1411,6 +1412,7 @@ mod tests {
         exercise_blind_circular_pocket(
             &[[0., 0.], [0.06, 0.], [0.06, 0.035], [0., 0.035], [0., 0.]],
             false,
+            false,
         );
     }
 
@@ -1427,6 +1429,7 @@ mod tests {
                 [0., 0.015],
                 [0.005, 0.],
             ],
+            false,
             false,
         );
     }
@@ -1445,11 +1448,30 @@ mod tests {
                 [0.005, 0.],
             ],
             true,
+            false,
         );
     }
 
     #[cfg(feature = "truck-boolean")]
-    fn exercise_blind_circular_pocket(points: &[[f64; 2]], grouped: bool) {
+    #[test]
+    fn independent_blind_circle_depths_preserve_entity_identity_and_rebuild() {
+        exercise_blind_circular_pocket(
+            &[
+                [0.005, 0.],
+                [0.055, 0.],
+                [0.06, 0.015],
+                [0.055, 0.035],
+                [0.005, 0.035],
+                [0., 0.015],
+                [0.005, 0.],
+            ],
+            true,
+            true,
+        );
+    }
+
+    #[cfg(feature = "truck-boolean")]
+    fn exercise_blind_circular_pocket(points: &[[f64; 2]], grouped: bool, independent: bool) {
         let mut app = MechaLabApp::default();
         let ctx = egui::Context::default();
         let mut profile = Sketch::new("Blind circle plate", None);
@@ -1589,18 +1611,38 @@ mod tests {
                 )
                 .is_err()
         );
-        let (frame, sketch, feature) = ready
-            .review
-            .blind_circles_feature_edit(&before, &reference, part.id, &holes, 0.002)
-            .unwrap();
+        let mut depths = vec![0.002; holes.len()];
+        if independent {
+            depths[1] = 0.003;
+        }
+        let (frame, sketch, feature) = if independent {
+            let specs = holes
+                .iter()
+                .zip(depths.iter())
+                .map(|(&(c, d), &depth)| (c, d, depth))
+                .collect::<Vec<_>>();
+            ready
+                .review
+                .blind_circles_independent_depths_edit(&before, &reference, part.id, &specs)
+                .unwrap()
+        } else {
+            ready
+                .review
+                .blind_circles_feature_edit(&before, &reference, part.id, &holes, 0.002)
+                .unwrap()
+        };
         let pocket_id = feature.id;
-        assert!((feature.distance_m - 0.0022).abs() < 1e-12);
+        let first_id = sketch.entities[0].id;
+        assert!((feature.distance_m - (if independent { 0.0032 } else { 0.0022 })).abs() < 1e-12);
         assert_eq!(sketch.entities.len(), holes.len());
         if grouped {
             assert!(
                 create_extrude_feature(&sketch, "not a new solid", 0.0022, Default::default())
                     .is_err()
             );
+        }
+        if independent {
+            assert_eq!(feature.blind_circle_depth_m(first_id, 0.0002), Some(0.002));
         }
         let revision = app.session.revision();
         app.apply_blind_circle_feature_edit(
@@ -1614,7 +1656,7 @@ mod tests {
         let dirty = app.session.document().clone();
         assert_eq!(dirty.sketches[0], original);
         finish(&mut app, pocket_id);
-        let check = |app: &MechaLabApp, z: f64| {
+        let check = |app: &MechaLabApp, z: f64, depths: &[f64]| {
             let doc = app.session.document();
             let feature = doc
                 .extrude_features
@@ -1640,12 +1682,14 @@ mod tests {
                     && f.planar_frame
                         .is_some_and(|p| (p.origin_m[2] - z).abs() < 1e-8)
             }));
-            assert!(shell.faces.iter().any(|f| f.wires.len() == 1
-                && f.wires[0].len() == 2
-                && f.planar_frame.is_some_and(
-                    |p| (p.origin_m[2] - (z - 0.002)).abs() < 1e-8 && p.normal_unit[2] > 0.999
-                )));
-            for level in [z, z - 0.002] {
+            assert!(shell.faces.iter().any(|f| {
+                f.wires.len() == 1
+                    && f.wires[0].len() == 2
+                    && f.planar_frame.is_some_and(|p| {
+                        (p.origin_m[2] - (z - depths[0])).abs() < 1e-8 && p.normal_unit[2] > 0.999
+                    })
+            }));
+            for level in [z, z - depths[0]] {
                 let rings = shell
                     .edges
                     .iter()
@@ -1679,16 +1723,16 @@ mod tests {
                 }
                 other => panic!("expected planar hit: {other:?}"),
             };
-            for (center, diameter) in &holes {
+            for ((center, diameter), depth) in holes.iter().zip(depths) {
                 assert!(
                     (pick(egui::pos2(
                         (center[0] * 10000.) as f32,
                         (center[1] * 10000.) as f32
-                    )) - (z - 0.002))
+                    )) - (z - depth))
                         .abs()
                         < 1e-8
                 );
-                for level in [z, z - 0.002] {
+                for level in [z, z - depth] {
                     assert!(
                         shell
                             .edges
@@ -1705,7 +1749,7 @@ mod tests {
             }
             assert!((pick(egui::pos2(300., 200.)) - z).abs() < 1e-8);
         };
-        check(&app, 0.006);
+        check(&app, 0.006, &depths);
         let complete = app.session.document().clone();
         app.session.undo(app.session.revision()).unwrap();
         assert_eq!(app.session.document(), &dirty);
@@ -1726,7 +1770,55 @@ mod tests {
             .unwrap();
         app.request_feature_recompute(base_id, true);
         finish(&mut app, pocket_id);
-        check(&app, 0.008);
+        check(&app, 0.008, &depths);
+        if independent {
+            let previous = app
+                .session
+                .document()
+                .extrude_features
+                .iter()
+                .find(|f| f.id == pocket_id)
+                .unwrap()
+                .clone();
+            let mut edited = previous.clone();
+            assert!(edited.set_blind_circle_depth_m(first_id, 0.0025, 0.0002));
+            assert_eq!(edited.distance_m, previous.distance_m); // deepest hole unchanged
+            app.session
+                .execute(
+                    DocumentCommand::UpdateExtrudeFeature {
+                        feature: Box::new(edited),
+                    },
+                    app.session.revision(),
+                )
+                .unwrap();
+            let stale = app
+                .session
+                .document()
+                .extrude_features
+                .iter()
+                .find(|f| f.id == pocket_id)
+                .unwrap();
+            assert_ne!(stale.state, ExtrudeFeatureState::UpToDate);
+            assert_eq!(
+                stale.result_geometry_asset_id,
+                previous.result_geometry_asset_id
+            );
+            app.request_feature_recompute(pocket_id, true);
+            finish(&mut app, pocket_id);
+            depths[0] = 0.0025;
+            check(&app, 0.008, &depths);
+            let current = app
+                .session
+                .document()
+                .extrude_features
+                .iter()
+                .find(|f| f.id == pocket_id)
+                .unwrap();
+            assert_ne!(
+                current.input_fingerprint_sha256,
+                previous.input_fingerprint_sha256
+            );
+        }
         let updated = app.session.document().clone();
         let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
         std::fs::create_dir(&dir).unwrap();
@@ -1739,6 +1831,26 @@ mod tests {
         mecha_project::save_project_with_assets(&path, &updated, &objects).unwrap();
         let loaded = mecha_project::load_project(&path).unwrap();
         assert_eq!(loaded, updated);
+        if independent {
+            let mut malicious = serde_json::to_value(&loaded).unwrap();
+            malicious["schema_version"] = serde_json::json!(18);
+            assert!(mecha_project::deserialize_project(&malicious.to_string()).is_err());
+            let mut duplicate = loaded.clone();
+            let f = duplicate
+                .extrude_features
+                .iter_mut()
+                .find(|f| f.id == pocket_id)
+                .unwrap();
+            f.blind_circle_depths[1].entity_id = f.blind_circle_depths[0].entity_id;
+            assert!(mecha_project::validate_project(&duplicate).is_err());
+        } else {
+            let mut legacy = serde_json::to_value(&loaded).unwrap();
+            legacy["schema_version"] = serde_json::json!(18);
+            assert_eq!(
+                mecha_project::deserialize_project(&legacy.to_string()).unwrap(),
+                loaded
+            );
+        }
         let id = loaded
             .extrude_features
             .iter()

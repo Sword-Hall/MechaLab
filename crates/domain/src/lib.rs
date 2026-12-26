@@ -5,14 +5,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 pub const PROJECT_FORMAT: &str = "mechalab-project";
-pub const CURRENT_SCHEMA_VERSION: u32 = 18;
+pub const CURRENT_SCHEMA_VERSION: u32 = 19;
 
 /// A persistent project document. Schema v2 adds explicit geometry references
 /// and a rigid-body assembly graph; schema v9 adds native planar sketches,
 /// Schema v10 adds optional persistent native BREP objects; schema v11 adds
 /// persistent parametric extrusion feature records; schema v12 records the
 /// owning kernel independently from the native BREP serialization format;
-/// schema v13 enables persistent Pocket Boolean operations; schema v14 adds generated-geometry provenance; schema v15 separates generated assets from imported assets; schema v16 adds authored extrusion cap support; schema v17 records non-global extrusion source planes; schema v18 allows explicit source-frame motion following. Earlier schema
+/// schema v13 enables persistent Pocket Boolean operations; schema v14 adds generated-geometry provenance; schema v15 separates generated assets from imported assets; schema v16 adds authored extrusion cap support; schema v17 records non-global extrusion source planes; schema v18 allows explicit source-frame motion following; schema v19 adds per-circle blind Pocket depths. Earlier schema
 /// migrations remain deterministic and preserve stable IDs.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -552,6 +552,15 @@ impl Sketch {
     }
 }
 
+/// Physical blind depth below the supported cap, bound to an entity ID
+/// rather than a mutable UI row or native topology index.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BlindCircleDepth {
+    pub entity_id: Uuid,
+    pub depth_m: f64,
+}
+
 /// Persistent extrusion design intent. The resulting native BREP is an immutable
 /// geometry asset; the feature record remains the editable source of truth.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -569,6 +578,10 @@ pub struct ExtrudeFeature {
     pub profile_signature_sha256: String,
     /// Extrusion length in SI metres. Positive values extend along the sketch normal.
     pub distance_m: f64,
+    /// Empty retains the legacy common-depth semantics. Otherwise travel
+    /// is max physical depth plus the cap outside offset.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blind_circle_depths: Vec<BlindCircleDepth>,
     pub direction: ExtrudeDirection,
     pub operation: ExtrudeOperation,
     pub state: ExtrudeFeatureState,
@@ -601,6 +614,7 @@ impl ExtrudeFeature {
             profile_entity_ids,
             profile_signature_sha256: profile_signature_sha256.into(),
             distance_m,
+            blind_circle_depths: Vec::new(),
             direction: ExtrudeDirection::SketchNormalPositive,
             operation: ExtrudeOperation::NewSolid,
             state: ExtrudeFeatureState::NeedsRecompute,
@@ -609,6 +623,85 @@ impl ExtrudeFeature {
             evaluator_version: None,
             last_error: None,
         }
+    }
+    /// Validate the ID mapping and maximum cutter travel independently of
+    /// geometric containment (which the native worker verifies).
+    pub fn valid_blind_circle_depths(&self, sketch: &Sketch) -> bool {
+        if self.blind_circle_depths.is_empty() {
+            return true;
+        }
+        let Some(support) = &sketch.extrusion_cap_support else {
+            return false;
+        };
+        if self.operation
+            != (ExtrudeOperation::Pocket {
+                target_feature_id: support.feature_id,
+            })
+            || self.source_sketch_id != sketch.id
+            || !(2..=16).contains(&self.blind_circle_depths.len())
+            || self.profile_entity_ids.len() != self.blind_circle_depths.len()
+            || !support.outside_offset_m.is_finite()
+            || support.outside_offset_m < 0.00001
+        {
+            return false;
+        }
+        let mut ids = std::collections::HashSet::new();
+        for depth in &self.blind_circle_depths {
+            if !depth.depth_m.is_finite()
+                || depth.depth_m < 0.00001
+                || !self.profile_entity_ids.contains(&depth.entity_id)
+                || !ids.insert(depth.entity_id)
+            {
+                return false;
+            }
+        }
+        let max = self
+            .blind_circle_depths
+            .iter()
+            .map(|d| d.depth_m)
+            .fold(0., f64::max)
+            + support.outside_offset_m;
+        max.is_finite() && (self.distance_m - max).abs() < 1e-10
+    }
+
+    pub fn blind_circle_depth_m(&self, entity_id: Uuid, offset_m: f64) -> Option<f64> {
+        if self.blind_circle_depths.is_empty() {
+            Some(self.distance_m - offset_m)
+        } else {
+            self.blind_circle_depths
+                .iter()
+                .find(|d| d.entity_id == entity_id)
+                .map(|d| d.depth_m)
+        }
+    }
+
+    /// Change only one existing mapped circle; caller commits the edited
+    /// feature through normal document command/undo/recompute.
+    pub fn set_blind_circle_depth_m(
+        &mut self,
+        entity_id: Uuid,
+        depth_m: f64,
+        offset_m: f64,
+    ) -> bool {
+        if !depth_m.is_finite() || depth_m < 0.00001 || !offset_m.is_finite() || offset_m < 0.00001
+        {
+            return false;
+        }
+        let Some(depth) = self
+            .blind_circle_depths
+            .iter_mut()
+            .find(|d| d.entity_id == entity_id)
+        else {
+            return false;
+        };
+        depth.depth_m = depth_m;
+        self.distance_m = self
+            .blind_circle_depths
+            .iter()
+            .map(|d| d.depth_m)
+            .fold(0., f64::max)
+            + offset_m;
+        true
     }
 }
 
@@ -880,6 +973,62 @@ impl Transform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blind_depths_are_bound_to_ids_and_maximum_travel() {
+        let base = Uuid::new_v4();
+        let first = Uuid::new_v4();
+        let second = Uuid::new_v4();
+        let mut sketch = Sketch::new("Grouped circles", None);
+        sketch.extrusion_cap_support = Some(ExtrusionCapSupport {
+            feature_id: base,
+            source_sketch_id: Uuid::new_v4(),
+            profile_signature_sha256: "a".repeat(64),
+            occurrence_id: Uuid::new_v4(),
+            outside_offset_m: 0.0002,
+            source_plane: None,
+        });
+        let mut f = ExtrudeFeature::new(
+            "Pocket",
+            sketch.id,
+            None,
+            vec![first, second],
+            "b".repeat(64),
+            0.0032,
+        );
+        f.operation = ExtrudeOperation::Pocket {
+            target_feature_id: base,
+        };
+        f.blind_circle_depths = vec![
+            BlindCircleDepth {
+                entity_id: second,
+                depth_m: 0.003,
+            },
+            BlindCircleDepth {
+                entity_id: first,
+                depth_m: 0.002,
+            },
+        ];
+        assert!(f.valid_blind_circle_depths(&sketch));
+        assert!(f.set_blind_circle_depth_m(first, 0.0025, 0.0002));
+        assert_eq!(f.blind_circle_depth_m(second, 0.0002), Some(0.003));
+        assert!((f.distance_m - 0.0032).abs() < 1e-12);
+        assert!(f.valid_blind_circle_depths(&sketch));
+        assert!(!f.set_blind_circle_depth_m(Uuid::new_v4(), 0.001, 0.0002));
+        assert!(!f.set_blind_circle_depth_m(first, f64::NAN, 0.0002));
+        let mut wrong = f.clone();
+        wrong.blind_circle_depths[0].entity_id = first;
+        assert!(!wrong.valid_blind_circle_depths(&sketch));
+        let mut wrong = f.clone();
+        wrong.distance_m = 0.0027;
+        assert!(!wrong.valid_blind_circle_depths(&sketch));
+        let mut wrong = f.clone();
+        wrong.operation = ExtrudeOperation::NewSolid;
+        assert!(!wrong.valid_blind_circle_depths(&sketch));
+        assert!(f.set_blind_circle_depth_m(first, 0.004, 0.0002));
+        assert!((f.distance_m - 0.0042).abs() < 1e-12);
+        assert!(f.valid_blind_circle_depths(&sketch));
+    }
 
     #[test]
     fn new_project_has_stable_identity_and_current_schema() {

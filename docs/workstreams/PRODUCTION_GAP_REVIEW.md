@@ -66,8 +66,8 @@ autocomplete classifier.
    thickness following. A separate cap-supported blind circular Pocket now
    uses a validated constructive native cavity on a straight strictly convex
    polygon prism, with a proper floor and cylinder wall. One cap-supported Pocket
-   can contain 1–16 disjoint editable circles at a common depth. Native kernel
-   also supports different depths. General curved Boolean,
+   can contain 1–16 disjoint editable circles with individually adjustable
+   depth, bound to source sketch entity IDs in schema v19. General curved Boolean,
    multi-cut chains on pre-cut targets, fillets and broader stable dependency
    remapping remain.
 3. **Assembly review and solve:** accurate body/joint constraint-state

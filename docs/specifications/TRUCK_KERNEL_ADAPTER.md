@@ -362,10 +362,9 @@ depth. The full set is checked before construction. Each cutter supplies
 its own exact circular entrance, cylinder and floor; all entrance wires
 are trimmed into the native cap at once. The original shape is immutable.
 The backend supports different cavity depths; the desktop workbench
-currently authors a single separate Pocket with a shared physical depth
-and multiple editable circle entities. **Add another blind circle** adds
-a row; the feature is created atomically, with one history entry. This
-uses existing cap support/profile identity and requires no schema change.
+authors a single separate Pocket with multiple editable circle entities
+and independently adjustable depths. **Add another blind circle** adds
+a row; the feature is created atomically, with one history entry. This uses existing cap support/profile identity; schema v19 records individual physical depths by stable sketch-entity UUID.
 Ordinary New Solid and non-cap Pocket still refuse disconnected profiles.
 Separate chained cut features, pre-cut base solids and mixed arbitrary
 profiles are not claimed supported.
@@ -377,3 +376,15 @@ The desktop regression authors two disjoint circles on a hexagonal
 plate, checks native floor picking at both centers and the untouched cap,
 rebuilds from 6 to 8 mm, tests undo/redo and save/reopen, and verifies
 that invalid thickness cannot partially publish any result.
+
+Schema v19 stores an optional `blind_circle_depths` list in the Pocket
+feature, never a face index. An empty list retains all v18 shared-depth
+semantics. For an explicit list the entity IDs must exactly cover the
+selected circles, without duplicates; the cutter travel is the greatest
+physical depth plus cap offset. Legacy schema inputs containing the field
+are rejected rather than silently changing intent. Individual edits mark
+the feature stale and participate in its evaluation fingerprint even when
+the greatest depth stays unchanged. In the feature history, each mapped
+circle has its own physical-depth editor; a valid legacy multi-circle
+Pocket can opt into individual depths. The worker rejects stale, invalid
+or non-circular mappings and preserves previous geometry on failure.

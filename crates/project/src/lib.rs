@@ -1157,7 +1157,17 @@ fn migrate_v17_value(mut value: Value) -> Result<Value, ProjectError> {
     Ok(value)
 }
 
-/// Parse schema v1-v18 data and return a current schema-v18 in-memory project.
+/// v18 features retain common depth; never infer an individual depth map.
+fn migrate_v18_value(mut value: Value) -> Result<Value, ProjectError> {
+    let object=value.as_object_mut().ok_or_else(||ProjectError::InvalidProject("schema v18 root must be an object".into()))?;
+    if object.get("extrude_features").and_then(Value::as_array).is_some_and(|features|features.iter().any(|f|f.get("blind_circle_depths").is_some())) {
+        return Err(ProjectError::InvalidProject("legacy feature contains schema-v19 blind circle depths".into()));
+    }
+    object.insert("schema_version".into(),Value::from(19));
+    Ok(value)
+}
+
+/// Parse schema v1-v19 data and return a current schema-v19 in-memory project.
 pub fn deserialize_project(contents: &str) -> Result<ProjectDocument, ProjectError> {
     let value: Value = serde_json::from_str(contents)?;
     let version = value
@@ -1195,6 +1205,7 @@ pub fn deserialize_project(contents: &str) -> Result<ProjectDocument, ProjectErr
         16 => value,
         17 => value,
         18 => value,
+        19 => value,
         other => {
             return Err(ProjectError::UnsupportedSchema {
                 found: u32::try_from(other).unwrap_or(u32::MAX),
@@ -1235,6 +1246,7 @@ pub fn deserialize_project(contents: &str) -> Result<ProjectDocument, ProjectErr
     let value = if version < 16 { migrate_v15_value(value)? } else { value };
     let value = if version < 17 { migrate_v16_value(value)? } else { value };
     let value = if version < 18 { migrate_v17_value(value)? } else { value };
+    let value = if version < 19 { migrate_v18_value(value)? } else { value };
     let project: ProjectDocument = serde_json::from_value(value)?;
     validate_project(&project)?;
     Ok(project)
@@ -1919,6 +1931,13 @@ pub fn validate_project(project: &ProjectDocument) -> Result<(), ProjectError> {
                     feature.id, entity_id
                 )));
             }
+        }
+        if !feature.valid_blind_circle_depths(sketch)
+            || (!feature.blind_circle_depths.is_empty()
+                && feature.state != ExtrudeFeatureState::Failed
+                && feature.profile_entity_ids.iter().any(|id| !sketch.entities.iter().any(|e| e.id==*id && !e.construction && matches!(e.geometry, SketchGeometry::Circle {..}))))
+        {
+            return Err(ProjectError::InvalidProject(format!("feature {} has an invalid blind circle depth mapping",feature.id)));
         }
         if let Some(asset_id) = feature.result_geometry_asset_id
             && !asset_ids.contains(&asset_id)
