@@ -302,6 +302,7 @@ impl NativeTopologyReview {
             let native = crate::sketch_placement::RigidTransform::from_plane(plane)?;
             Some(mecha_domain::ExtrusionCapSourcePlane {
                 reference_frame_id,
+                motion_owner_component_id: None,
                 native_transform: mecha_domain::Transform {
                     position_m: native.translation_m,
                     rotation_xyzw: native.rotation_xyzw,
@@ -320,6 +321,31 @@ impl NativeTopologyReview {
             source_plane,
         });
         sketch.name = "Sketch following extrusion end cap".into();
+        Ok((frame, sketch))
+    }
+
+    /// Explicitly opt into rigid source-plane movement, only for its
+    /// independent original owner. The original fixed datum remains intact.
+    pub fn following_moving_cap_sketch(
+        &self,
+        document: &ProjectDocument,
+        reference: &NativeTopologyReference,
+        occurrence: Uuid,
+        offset_m: f64,
+    ) -> Result<(mecha_domain::ReferenceFrame, mecha_domain::Sketch), NativeTopologyError> {
+        let (frame, mut sketch) =
+            self.following_cap_sketch(document, reference, occurrence, offset_m)?;
+        let receipt = sketch
+            .extrusion_cap_support
+            .as_mut()
+            .and_then(|s| s.source_plane.as_mut())
+            .ok_or(NativeTopologyError::UnsupportedCap)?;
+        receipt.motion_owner_component_id = Some(crate::sketch_placement::cap_motion_owner(
+            document,
+            receipt.reference_frame_id,
+            occurrence,
+        )?);
+        sketch.name = "Sketch following movable extrusion source".into();
         Ok((frame, sketch))
     }
 

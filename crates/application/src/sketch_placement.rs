@@ -103,6 +103,57 @@ pub(crate) fn cap_source_plane(
     }
 }
 
+/// Only independently owned, rigid source datum chains can drive moving caps.
+/// No shared ancestry, generated component, or recursive ownership in this slice.
+pub(crate) fn cap_motion_owner(
+    project: &mecha_domain::ProjectDocument,
+    source_frame: uuid::Uuid,
+    occurrence: uuid::Uuid,
+) -> Result<uuid::Uuid, SketchPlacementError> {
+    let invalid = || SketchPlacementError::InvalidCapSupport;
+    let frame = project
+        .reference_frames
+        .iter()
+        .find(|f| f.id == source_frame)
+        .ok_or_else(invalid)?;
+    let body = project
+        .bodies
+        .iter()
+        .find(|b| b.id == frame.body_id)
+        .ok_or_else(invalid)?;
+    let owner = body.component_id;
+    let chain =
+        |start: uuid::Uuid| -> Result<std::collections::HashSet<uuid::Uuid>, SketchPlacementError> {
+            let mut ids = std::collections::HashSet::new();
+            let mut id = Some(start);
+            while let Some(current) = id {
+                if !ids.insert(current) {
+                    return Err(invalid());
+                }
+                let part = project
+                    .components
+                    .iter()
+                    .find(|c| c.id == current)
+                    .ok_or_else(invalid)?;
+                id = part.parent_component_id;
+            }
+            Ok(ids)
+        };
+    let source_chain = chain(owner)?;
+    let target_chain = chain(occurrence)?;
+    if !source_chain.is_disjoint(&target_chain)
+        || project.components.iter().any(|c| {
+            source_chain.contains(&c.id)
+                && c.geometry_asset_id
+                    .is_some_and(|id| project.generated_geometry_assets.iter().any(|a| a.id == id))
+        })
+    {
+        return Err(invalid());
+    }
+    resolve_rigid_component_transform(project, owner)?;
+    Ok(owner)
+}
+
 pub(crate) fn signed_plane_height(plane: mecha_geometry::PlaneFrame3, p: [f64; 3]) -> f64 {
     (0..3)
         .map(|i| (p[i] - plane.origin_m[i]) * plane.normal_unit[i])
@@ -152,7 +203,16 @@ pub fn resolve_authored_sketch_plane(
     }
     let native_source = cap_source_plane(support, feature)?;
     let actual_source = resolve_sketch_plane(project, source.reference_frame_id)?;
-    if !plane_axes_match(native_source.origin_m, actual_source.origin_m)
+    let moving_owner = support
+        .source_plane
+        .as_ref()
+        .and_then(|p| p.motion_owner_component_id);
+    if let Some(owner) = moving_owner {
+        let source_frame = source.reference_frame_id.ok_or_else(invalid)?;
+        if cap_motion_owner(project, source_frame, support.occurrence_id)? != owner {
+            return Err(invalid());
+        }
+    } else if !plane_axes_match(native_source.origin_m, actual_source.origin_m)
         || !plane_axes_match(native_source.x_axis_unit, actual_source.x_axis_unit)
         || !plane_axes_match(native_source.y_axis_unit, actual_source.y_axis_unit)
         || !plane_axes_match(native_source.normal_unit, actual_source.normal_unit)
@@ -188,10 +248,17 @@ pub fn resolve_authored_sketch_plane(
     ) {
         return Err(invalid());
     }
-    let delta = feature.distance_m + support.outside_offset_m
-        - signed_plane_height(native_source, local.translation_m);
-    for i in 0..3 {
-        local.translation_m[i] += delta * native_source.normal_unit[i];
+    if moving_owner.is_some() {
+        let baseline = RigidTransform::from_plane(native_source)?;
+        let mut relative = baseline.inverse().compose(local);
+        relative.translation_m[2] = feature.distance_m + support.outside_offset_m;
+        local = RigidTransform::from_plane(actual_source)?.compose(relative);
+    } else {
+        let delta = feature.distance_m + support.outside_offset_m
+            - signed_plane_height(native_source, local.translation_m);
+        for i in 0..3 {
+            local.translation_m[i] += delta * native_source.normal_unit[i];
+        }
     }
     resolve_rigid_component_transform(project, body.component_id)?
         .compose(local)

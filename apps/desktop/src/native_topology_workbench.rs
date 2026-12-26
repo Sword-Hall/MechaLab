@@ -620,6 +620,14 @@ impl NativeTopologyWorkbench {
                             if ui.add_enabled(!locked,egui::Button::new("Create sketch following end cap")).clicked() {
                                 draft = Some((ready.key.revision,frame,sketch));
                             }
+                            if let Ok((frame,sketch))=ready.review.reference(doc,address).and_then(|r|
+                                ready.review.following_moving_cap_sketch(doc,&r,occurrence,self.datum_offset_mm*0.001)) {
+                                ui.weak("Also follow rigid translation and rotation of this independent source frame.");
+                                if ui.add_enabled(!locked,egui::Button::new("Create sketch following movable source")).clicked() {
+                                    draft=Some((ready.key.revision,frame,sketch));
+                                }
+                            }
+
                         }
                     }
                     match proposal {
@@ -985,23 +993,29 @@ mod tests {
     #[cfg(feature = "truck-boolean")]
     #[test]
     fn verified_face_creates_fixed_datum_and_real_blind_recess() {
-        exercise_face_recess(false, false);
+        exercise_face_recess(false, false, false);
     }
 
     #[cfg(feature = "truck-boolean")]
     #[test]
     fn authored_end_cap_keeps_pocket_open_after_thickness_edit() {
-        exercise_face_recess(true, false);
+        exercise_face_recess(true, false, false);
     }
 
     #[cfg(feature = "truck-boolean")]
     #[test]
     fn tilted_translated_source_cap_keeps_pocket_open_after_thickness_edit() {
-        exercise_face_recess(true, true);
+        exercise_face_recess(true, true, false);
     }
 
     #[cfg(feature = "truck-boolean")]
-    fn exercise_face_recess(follow: bool, tilted: bool) {
+    #[test]
+    fn moving_source_cap_preserves_profile_through_translation_and_rotation() {
+        exercise_face_recess(true, true, true);
+    }
+
+    #[cfg(feature = "truck-boolean")]
+    fn exercise_face_recess(follow: bool, tilted: bool, moving_source: bool) {
         use mecha_application::{
             create_pocket_feature,
             sketch_placement::{
@@ -1254,10 +1268,22 @@ mod tests {
                     .following_cap_sketch(app.session.document(), &reference, component.id, 0.)
                     .is_err()
             );
-            ready
-                .review
-                .following_cap_sketch(app.session.document(), &reference, component.id, 0.0002)
-                .unwrap()
+            if moving_source {
+                ready
+                    .review
+                    .following_moving_cap_sketch(
+                        app.session.document(),
+                        &reference,
+                        component.id,
+                        0.0002,
+                    )
+                    .unwrap()
+            } else {
+                ready
+                    .review
+                    .following_cap_sketch(app.session.document(), &reference, component.id, 0.0002)
+                    .unwrap()
+            }
         } else {
             ready
                 .review
@@ -1340,7 +1366,7 @@ mod tests {
             .unwrap();
         app.request_feature_recompute(pocket_id, true);
         finish(&mut app, pocket_id);
-        let check_recess = |app: &MechaLabApp, depth: f64| {
+        let check_recess = |app: &MechaLabApp, depth: f64, native_to_source: RigidTransform| {
             let result = app
                 .session
                 .document()
@@ -1399,7 +1425,7 @@ mod tests {
                 "top cap must have a hole, not an enclosed void"
             );
         };
-        check_recess(&app, 0.006);
+        check_recess(&app, 0.006, native_to_source);
         if follow {
             let prior = app.session.document().clone();
             let mut thicker = prior
@@ -1468,6 +1494,7 @@ mod tests {
                 sketch: source,
                 plane: local_plane,
                 target_feature: Some(changed_target),
+                target_plane: Some(native.sketch_plane().to_kernel_frame().unwrap()),
                 target_brep: Some(mecha_application::geometry::SerializedShape {
                     backend_id: mecha_application::geometry::BackendId::new(
                         old_asset.brep_kernel_id.clone().unwrap(),
@@ -1525,7 +1552,19 @@ mod tests {
                     .unwrap()
                     .transform
                     .position_m[0] += 0.01;
-                assert!(resolve_authored_sketch_plane(&altered, sketch).is_err());
+                assert_eq!(
+                    resolve_authored_sketch_plane(&altered, sketch).is_ok(),
+                    moving_source
+                );
+                if moving_source {
+                    altered
+                        .components
+                        .iter_mut()
+                        .find(|c| c.id == owner)
+                        .unwrap()
+                        .parent_component_id = Some(component.id);
+                    assert!(resolve_authored_sketch_plane(&altered, sketch).is_err());
+                }
             }
             // Raw frame, and therefore fixed-datum and assembly users, never moves.
             assert_eq!(resolve_sketch_plane(&dirty, Some(frame_id)).unwrap(), plane);
@@ -1537,7 +1576,7 @@ mod tests {
             );
             app.request_feature_recompute(base_id, true);
             finish(&mut app, pocket_id);
-            check_recess(&app, 0.008);
+            check_recess(&app, 0.008, native_to_source);
             let updated = app.session.document().clone();
             assert_eq!(
                 resolve_authored_sketch_plane(
@@ -1554,7 +1593,7 @@ mod tests {
             app.session.redo(app.session.revision()).unwrap();
             app.session.redo(app.session.revision()).unwrap();
             assert_eq!(app.session.document(), &updated);
-            check_recess(&app, 0.008);
+            check_recess(&app, 0.008, native_to_source);
         }
         let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
         std::fs::create_dir(&dir).unwrap();
@@ -1593,6 +1632,18 @@ mod tests {
                 mecha_project::load_project_generated_geometry_brep(&path, id).unwrap();
             NativeTopologyReview::inspect(&reopened, pocket_id, &native, &TruckKernel::new())
                 .unwrap();
+            if tilted {
+                let mut legacy = serde_json::to_value(&reopened).unwrap();
+                legacy["schema_version"] = serde_json::json!(17);
+                if moving_source {
+                    assert!(mecha_project::deserialize_project(&legacy.to_string()).is_err());
+                } else {
+                    assert_eq!(
+                        mecha_project::deserialize_project(&legacy.to_string()).unwrap(),
+                        reopened
+                    );
+                }
+            }
             if !tilted {
                 // A real v16 global-cap project still loads as the same v17
                 // project. A new framed receipt is not invented or accepted
@@ -1615,14 +1666,16 @@ mod tests {
         }
         if let Some((owner, _)) = source_component {
             let prior = app.session.document().clone();
-            let mut transform = prior
-                .components
-                .iter()
-                .find(|c| c.id == owner)
+            let a = 0.22_f64;
+            let transform = Transform {
+                position_m: [0.013, 0.007, -0.004],
+                rotation_xyzw: [0., a.sin(), 0., a.cos()],
+                scale: [1.; 3],
+            };
+            let new_source = RigidTransform::from_transform(&transform)
                 .unwrap()
-                .transform
-                .clone();
-            transform.position_m[0] += 0.01;
+                .compose(native);
+            let new_world_to_source = new_source.inverse().compose(placement.inverse());
             app.session
                 .execute(
                     DocumentCommand::SetComponentTransform {
@@ -1633,18 +1686,165 @@ mod tests {
                 )
                 .unwrap();
             let dirty = app.session.document().clone();
-            let mut service = crate::feature_worker::FeatureRecomputeService::start().unwrap();
-            assert!(
-                crate::feature_worker::FeatureBatch::start(&app.session, base_id, &mut service)
-                    .is_err()
-            );
-            assert_eq!(app.session.document(), &dirty);
             assert_eq!(
                 dirty.generated_geometry_assets,
                 prior.generated_geometry_assets
             );
-            app.session.undo(app.session.revision()).unwrap();
-            assert_eq!(app.session.document(), &prior);
+            if !moving_source {
+                let mut service = crate::feature_worker::FeatureRecomputeService::start().unwrap();
+                assert!(
+                    crate::feature_worker::FeatureBatch::start(&app.session, base_id, &mut service)
+                        .is_err()
+                );
+                assert_eq!(app.session.document(), &dirty);
+                app.session.undo(app.session.revision()).unwrap();
+                assert_eq!(app.session.document(), &prior);
+            } else {
+                let cutter = dirty.sketches.iter().find(|s| s.id == sketch_id).unwrap();
+                let authored = resolve_authored_sketch_plane(&dirty, cutter).unwrap();
+                let original = resolve_authored_sketch_plane(
+                    &prior,
+                    prior.sketches.iter().find(|s| s.id == sketch_id).unwrap(),
+                )
+                .unwrap();
+                let a = new_world_to_source.transform_point(authored.origin_m);
+                let b = world_to_source.transform_point(original.origin_m);
+                for i in 0..3 {
+                    assert!((a[i] - b[i]).abs() < 1e-9);
+                }
+                assert!((a[2] - 0.0082).abs() < 1e-9);
+                for (a, b) in [
+                    (authored.x_axis_unit, original.x_axis_unit),
+                    (authored.y_axis_unit, original.y_axis_unit),
+                    (authored.normal_unit, original.normal_unit),
+                ] {
+                    let a = new_world_to_source.transform_vector(a);
+                    let b = world_to_source.transform_vector(b);
+                    for i in 0..3 {
+                        assert!((a[i] - b[i]).abs() < 1e-9);
+                    }
+                }
+                let mut nonrigid = dirty.clone();
+                nonrigid
+                    .components
+                    .iter_mut()
+                    .find(|c| c.id == owner)
+                    .unwrap()
+                    .transform
+                    .scale[0] = 1.1;
+                assert!(resolve_authored_sketch_plane(&nonrigid, cutter).is_err());
+                let mut coupled = dirty.clone();
+                coupled
+                    .components
+                    .iter_mut()
+                    .find(|c| c.id == owner)
+                    .unwrap()
+                    .parent_component_id = Some(component.id);
+                assert!(resolve_authored_sketch_plane(&coupled, cutter).is_err());
+                // Rebuilt intent requires a new native cap; an otherwise valid
+                // old 8 mm plate at the old source frame must not be reused.
+                let root = dirty
+                    .extrude_features
+                    .iter()
+                    .find(|f| f.id == base_id)
+                    .unwrap()
+                    .clone();
+                let asset = prior
+                    .generated_geometry_assets
+                    .iter()
+                    .find(|a| Some(a.id) == root.result_geometry_asset_id)
+                    .unwrap();
+                let object = app
+                    .staged_asset_objects
+                    .iter()
+                    .find(|o| Some(&o.sha256) == asset.brep_sha256.as_ref())
+                    .unwrap();
+                let native_plane = RigidTransform::from_plane(authored)
+                    .unwrap()
+                    .relative_to(placement)
+                    .sketch_plane()
+                    .to_kernel_frame()
+                    .unwrap();
+                let snapshot = mecha_application::FeatureEvaluationSnapshot {
+                    document_revision: app.session.revision(),
+                    input_fingerprint_sha256: "c".repeat(64),
+                    feature: dirty
+                        .extrude_features
+                        .iter()
+                        .find(|f| f.id == pocket_id)
+                        .unwrap()
+                        .clone(),
+                    sketch: cutter.clone(),
+                    plane: native_plane,
+                    target_feature: Some(root),
+                    target_plane: Some(new_source.sketch_plane().to_kernel_frame().unwrap()),
+                    target_brep: Some(mecha_application::geometry::SerializedShape {
+                        backend_id: mecha_application::geometry::BackendId::new(
+                            asset.brep_kernel_id.clone().unwrap(),
+                        )
+                        .unwrap(),
+                        backend_version: asset.brep_kernel_version.clone().unwrap(),
+                        format: asset.brep_format.clone().unwrap(),
+                        bytes: object.bytes.clone(),
+                    }),
+                };
+                assert!(matches!(
+                    mecha_application::evaluate_feature_snapshot(
+                        &TruckKernel::new(),
+                        snapshot,
+                        Default::default(),
+                        mecha_application::geometry::TessellationOptions {
+                            chordal_deviation_m: 0.0005,
+                            angular_deflection_rad: 0.35,
+                            max_triangles: 10000
+                        }
+                    ),
+                    Err(mecha_application::FeatureEvaluationError::InvalidCapSupport)
+                ));
+                app.request_feature_recompute(base_id, true);
+                finish(&mut app, pocket_id);
+                check_recess(&app, 0.008, new_source.inverse());
+                let updated = app.session.document().clone();
+                app.session.undo(app.session.revision()).unwrap();
+                assert_eq!(app.session.document(), &dirty);
+                app.session.undo(app.session.revision()).unwrap();
+                assert_eq!(app.session.document(), &prior);
+                app.session.redo(app.session.revision()).unwrap();
+                app.session.redo(app.session.revision()).unwrap();
+                assert_eq!(app.session.document(), &updated);
+                check_recess(&app, 0.008, new_source.inverse());
+                let moved_path = dir.join("moved-source.json");
+                let objects = app
+                    .staged_asset_objects
+                    .iter()
+                    .map(|o| (**o).clone())
+                    .collect::<Vec<_>>();
+                mecha_project::save_project_with_assets(&moved_path, &updated, &objects).unwrap();
+                let reopened = mecha_project::load_project(&moved_path).unwrap();
+                assert_eq!(reopened, updated);
+                let final_plane = resolve_authored_sketch_plane(
+                    &reopened,
+                    reopened
+                        .sketches
+                        .iter()
+                        .find(|s| s.id == sketch_id)
+                        .unwrap(),
+                )
+                .unwrap();
+                assert_eq!(final_plane, authored);
+                let result = reopened
+                    .extrude_features
+                    .iter()
+                    .find(|f| f.id == pocket_id)
+                    .unwrap()
+                    .result_geometry_asset_id
+                    .unwrap();
+                let (_, native) =
+                    mecha_project::load_project_generated_geometry_brep(&moved_path, result)
+                        .unwrap();
+                NativeTopologyReview::inspect(&reopened, pocket_id, &native, &TruckKernel::new())
+                    .unwrap();
+            }
         }
         std::fs::remove_dir_all(dir).unwrap();
     }

@@ -55,8 +55,10 @@ autocomplete classifier.
    cap attachment and does not follow a thickness change. A separate explicit
    end-cap sketch supports direct Pocket thickness following for global-XY
    and rigid tilted/translated fixed-source-plane New Solid extrusions with
-   matching profile identity and unique occurrence. Moving the authored
-   source plane itself requires review; it is not silently remapped.
+   matching profile identity and unique occurrence. An explicitly opted-in
+   independent rigid source owner can also translate/rotate; v17 fixed-source
+   receipts retain their previous refusal. Reattachment and shared ancestry
+   require review rather than silent remapping.
    Worker verifies current native cap before atomic publication. Shared results
    and non-rigid or stale selections are refused.
    Next add broader stable feature-dependency remapping where

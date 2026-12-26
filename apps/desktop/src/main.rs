@@ -2851,6 +2851,7 @@ impl MechaLabApp {
         let id = sketch.id;
         let frame_id = frame.id;
         let cap_target = sketch.extrusion_cap_support.as_ref().map(|s|s.feature_id);
+        let follows_source=sketch.extrusion_cap_support.as_ref().and_then(|s|s.source_plane.as_ref()).is_some_and(|p|p.motion_owner_component_id.is_some());
         match self.session.execute_batch(vec![
             DocumentCommand::AddReferenceFrame { frame },
             DocumentCommand::AddSketch { sketch: Box::new(sketch), index: None },
@@ -2868,7 +2869,7 @@ impl MechaLabApp {
                 self.status = if let Some(target)=cap_target {
                     self.extrude_source_sketch_id=Some(id);
                     self.pocket_target=Some(target);
-                    "End-cap sketch created; direct Pocket follows extrusion thickness.".into()
+                    if follows_source {"End-cap sketch follows thickness and rigid source-frame motion.".into()} else {"End-cap sketch created; direct Pocket follows extrusion thickness.".into()}
                 } else {
                     "Fixed face datum and sketch created; face changes do not update the datum.".into()
                 };
@@ -2984,7 +2985,9 @@ impl MechaLabApp {
                         ui.separator();
                         ui.label(format!("{} constraints", sketch.constraints.len()));
                         ui.separator();
-                        ui.weak(if sketch.extrusion_cap_support.is_some() {
+                        ui.weak(if sketch.extrusion_cap_support.as_ref().and_then(|s|s.source_plane.as_ref()).is_some_and(|p|p.motion_owner_component_id.is_some()) {
+                            "Follows movable extrusion source"
+                        } else if sketch.extrusion_cap_support.is_some() {
                             "Follows extrusion end cap"
                         } else if sketch.reference_frame_id.is_some() {
                             "Body-local plane"

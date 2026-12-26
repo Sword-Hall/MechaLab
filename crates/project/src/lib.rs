@@ -1146,7 +1146,18 @@ fn migrate_v16_value(mut value: Value) -> Result<Value, ProjectError> {
     Ok(value)
 }
 
-/// Parse schema v1-v17 data and return a current schema-v17 in-memory project.
+/// v17 framed cap receipts keep their deliberate fixed-source behavior.
+fn migrate_v17_value(mut value: Value) -> Result<Value, ProjectError> {
+    let object=value.as_object_mut().ok_or_else(||ProjectError::InvalidProject("schema v17 root must be an object".into()))?;
+    if object.get("sketches").and_then(Value::as_array).is_some_and(|sketches|
+        sketches.iter().any(|s|s.get("extrusion_cap_support").and_then(|c|c.get("source_plane")).and_then(|c|c.get("motion_owner_component_id")).is_some())) {
+        return Err(ProjectError::InvalidProject("legacy cap contains schema-v18 motion opt-in".into()));
+    }
+    object.insert("schema_version".into(),Value::from(18));
+    Ok(value)
+}
+
+/// Parse schema v1-v18 data and return a current schema-v18 in-memory project.
 pub fn deserialize_project(contents: &str) -> Result<ProjectDocument, ProjectError> {
     let value: Value = serde_json::from_str(contents)?;
     let version = value
@@ -1183,6 +1194,7 @@ pub fn deserialize_project(contents: &str) -> Result<ProjectDocument, ProjectErr
         15 => value,
         16 => value,
         17 => value,
+        18 => value,
         other => {
             return Err(ProjectError::UnsupportedSchema {
                 found: u32::try_from(other).unwrap_or(u32::MAX),
@@ -1222,6 +1234,7 @@ pub fn deserialize_project(contents: &str) -> Result<ProjectDocument, ProjectErr
     };
     let value = if version < 16 { migrate_v15_value(value)? } else { value };
     let value = if version < 17 { migrate_v16_value(value)? } else { value };
+    let value = if version < 18 { migrate_v17_value(value)? } else { value };
     let project: ProjectDocument = serde_json::from_value(value)?;
     validate_project(&project)?;
     Ok(project)
@@ -1780,7 +1793,7 @@ pub fn validate_project(project: &ProjectDocument) -> Result<(), ProjectError> {
             }
             if let Some(receipt)=&support.source_plane {
                 validate_transform(&receipt.native_transform,"extrusion cap source plane")?;
-                if receipt.native_transform.scale != [1.0;3] {
+                if receipt.native_transform.scale != [1.0;3] || receipt.motion_owner_component_id.is_some_and(|id| !component_ids.contains(&id)) {
                     return Err(ProjectError::InvalidProject("extrusion cap source plane must be rigid".into()));
                 }
             }

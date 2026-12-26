@@ -235,3 +235,33 @@ and 2 mm floor corners in source-plane coordinates, with a real native inner
 wire on the end cap. Old native geometry, changed source-plane placement,
 and shared targets are negative controls. Save/reopen and undo/redo are
 checked, including migration of a v16 global cap.
+
+### Explicit moving source-frame support (schema v18)
+
+A separate **Create sketch following movable source** option opts a framed
+extrusion's direct Pocket into following its source datum's rigid motion.
+The source owner UUID and original source plane are retained. Existing v17
+framed receipts remain fixed-source attachments; global-XY and fixed datum
+behavior is unchanged. The source frame and owning component must remain
+the same, the source chain must be rigid and independent of the generated
+target occurrence (no shared ancestry or generated source components).
+Reattachment, shared targets, changed profile identity, and non-rigid
+sources are refused. The original body-local reference frame stays fixed.
+
+The resolver converts the original picked cutter frame to the original
+source's local coordinates, replaces its normal coordinate with the
+authored distance plus offset, then maps that frame through the current
+source plane and independent occurrence placement. The geometry batch
+passes the current root plane to the downstream worker with the newly
+staged upstream B-rep; the worker verifies the actual analytic end cap and
+cutter direction/offset in that plane before subtraction. Whole-batch atomic
+publication and revision checks still apply.
+
+Regression uses the tilted and translated 60 × 35 mm plate with independent
+occurrence placement: after the 6→8 mm edit, move its source owner by
+(13, 7, −4) mm and rotate it 0.44 rad around Y. The opening and floor must
+retain their original source-local 12 × 8 mm footprint and 2 mm depth,
+and the sketch axes must stay aligned in source-local coordinates. The old
+native plate at the previous source pose must fail the current cap check.
+Save/reopen and undo/redo preserve the moved result; legacy v17 fixed-source
+behavior and refusal of non-rigid or coupled sources remain separate controls.

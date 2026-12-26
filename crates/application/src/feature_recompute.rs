@@ -429,6 +429,8 @@ pub struct FeatureEvaluationSnapshot {
     pub sketch: Sketch,
     pub plane: PlaneFrame3,
     pub target_feature: Option<ExtrudeFeature>,
+    /// Current authored root plane in native coordinates for moving caps.
+    pub target_plane: Option<PlaneFrame3>,
     pub target_brep: Option<SerializedShape>,
 }
 
@@ -522,6 +524,7 @@ pub fn evaluate_feature_snapshot(
         ExtrudeOperation::NewSolid => {
             if snapshot.sketch.extrusion_cap_support.is_some()
                 || snapshot.target_feature.is_some()
+                || snapshot.target_plane.is_some()
                 || snapshot.target_brep.is_some()
             {
                 return Err(FeatureEvaluationError::InvalidPocketTarget);
@@ -553,8 +556,30 @@ pub fn evaluate_feature_snapshot(
                 use crate::sketch_placement::{
                     cap_source_plane, plane_axes_match, signed_plane_height,
                 };
-                let source_plane = cap_source_plane(support, target_feature)
+                let recorded = cap_source_plane(support, target_feature)
                     .map_err(|_| FeatureEvaluationError::InvalidCapSupport)?;
+                let source_plane = if support
+                    .source_plane
+                    .as_ref()
+                    .is_some_and(|p| p.motion_owner_component_id.is_some())
+                {
+                    snapshot
+                        .target_plane
+                        .ok_or(FeatureEvaluationError::InvalidCapSupport)?
+                } else {
+                    if let Some(actual) = snapshot.target_plane {
+                        if !plane_axes_match(recorded.origin_m, actual.origin_m)
+                            || !plane_axes_match(recorded.x_axis_unit, actual.x_axis_unit)
+                            || !plane_axes_match(recorded.y_axis_unit, actual.y_axis_unit)
+                            || !plane_axes_match(recorded.normal_unit, actual.normal_unit)
+                        {
+                            return Err(FeatureEvaluationError::InvalidCapSupport);
+                        }
+                    }
+                    recorded
+                };
+                source_plane.validate()?;
+
                 if support.feature_id != target_feature_id
                     || target_feature.operation != ExtrudeOperation::NewSolid
                     || target_feature.source_sketch_id != support.source_sketch_id
@@ -1135,6 +1160,7 @@ mod tests {
                 sketch,
                 plane: PlaneFrame3::IDENTITY,
                 target_feature: None,
+                target_plane: None,
                 target_brep: None,
             },
             crate::SketchProfileTolerance::default(),
@@ -1181,6 +1207,7 @@ mod tests {
                 sketch,
                 plane: PlaneFrame3::IDENTITY,
                 target_feature: None,
+                target_plane: None,
                 target_brep: None,
             },
             crate::SketchProfileTolerance::default(),
@@ -1249,6 +1276,7 @@ mod tests {
                     sketch,
                     plane: PlaneFrame3::IDENTITY,
                     target_feature: None,
+                    target_plane: None,
                     target_brep: None,
                 },
                 crate::SketchProfileTolerance::default(),
@@ -1429,6 +1457,7 @@ mod tests {
                 sketch,
                 plane: PlaneFrame3::IDENTITY,
                 target_feature: None,
+                target_plane: None,
                 target_brep: None,
             },
             crate::SketchProfileTolerance::default(),

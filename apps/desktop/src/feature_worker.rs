@@ -651,6 +651,7 @@ fn make_snapshot(
         sketch: sketch.clone(),
         plane,
         target_feature: None,
+        target_plane: None,
         target_brep: None,
     };
     if let ExtrudeOperation::Pocket { target_feature_id } = feature.operation {
@@ -684,6 +685,13 @@ fn make_snapshot(
             || mecha_project::sha256_hex(&object.bytes) != object.sha256
         {
             return Err("Native Pocket target failed verification".to_owned());
+        }
+        if sketch.extrusion_cap_support.is_some() {
+            snapshot.target_plane = Some(
+                *planes
+                    .get(&target_feature_id)
+                    .ok_or("Missing authored cap source plane")?,
+            );
         }
         snapshot.target_feature = Some(target.clone());
         snapshot.target_brep = Some(SerializedShape {
@@ -1026,6 +1034,7 @@ mod tests {
             sketch,
             plane: PlaneFrame3::IDENTITY,
             target_feature: None,
+            target_plane: None,
             target_brep: None,
         };
         FeatureWorkerJob {
