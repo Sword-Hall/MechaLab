@@ -479,6 +479,86 @@ impl NativeTopologyReview {
         Ok((sketch, feature))
     }
 
+    /// Author a separate, depth-following blind circular Pocket from an
+    /// isolated rectangular extrusion cap. Positive depth is measured from
+    /// the cap, not from the cutter's noncoincident outside start.
+    pub fn blind_circle_feature_edit(
+        &self,
+        document: &ProjectDocument,
+        reference: &NativeTopologyReference,
+        occurrence: Uuid,
+        center_m: [f64; 2],
+        diameter_m: f64,
+        depth_m: f64,
+    ) -> Result<
+        (
+            mecha_domain::ReferenceFrame,
+            mecha_domain::Sketch,
+            mecha_domain::ExtrudeFeature,
+        ),
+        NativeTopologyError,
+    > {
+        const OFFSET: f64 = 0.0002;
+        let (frame, mut sketch) =
+            self.following_cap_sketch(document, reference, occurrence, OFFSET)?;
+        let target = document
+            .extrude_features
+            .iter()
+            .find(|f| f.id == self.identity.feature_id)
+            .ok_or(NativeTopologyError::NoCurrentResult)?;
+        if document.extrude_features.iter().any(|f| {
+            f.operation
+                == (mecha_domain::ExtrudeOperation::Pocket {
+                    target_feature_id: target.id,
+                })
+        }) {
+            return Err(NativeTopologyError::HoleEdit(
+                "target already has downstream cut intent".into(),
+            ));
+        }
+        let source_plane = crate::sketch_placement::resolve_sketch_plane(
+            document,
+            target.source_reference_frame_id,
+        )?;
+        let request = mecha_geometry::RectangularPrismBlindCircleRequest {
+            source_plane,
+            prism_height_m: target.distance_m,
+            center_m,
+            radius_m: diameter_m * 0.5,
+            depth_m,
+        };
+        mecha_geometry::topology::validate_rectangular_prism_blind_circle_target(
+            &self.catalog,
+            &request,
+        )?;
+        let mut point = source_plane.map_point(center_m);
+        for i in 0..3 {
+            point[i] += source_plane.normal_unit[i] * (target.distance_m + OFFSET);
+        }
+        let local = crate::sketch_placement::RigidTransform::from_transform(&frame.transform)?
+            .inverse()
+            .transform_point(point);
+        if local[2].abs() > 1e-8 {
+            return Err(NativeTopologyError::UnsupportedCap);
+        }
+        sketch.name = "Blind circular Pocket profile".into();
+        sketch.entities.push(mecha_domain::SketchEntity::new(
+            mecha_domain::SketchGeometry::Circle {
+                center_m: [local[0], local[1]],
+                radius_m: request.radius_m,
+            },
+        ));
+        let feature = crate::create_pocket_feature(
+            &sketch,
+            format!("Blind hole Ø{:.3} mm", diameter_m * 1000.0),
+            depth_m + OFFSET,
+            target.id,
+            Default::default(),
+        )
+        .map_err(|e| NativeTopologyError::HoleEdit(e.to_string()))?;
+        Ok((frame, sketch, feature))
+    }
+
     pub fn resolve(
         &self,
         document: &ProjectDocument,

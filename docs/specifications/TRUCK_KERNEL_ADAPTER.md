@@ -304,3 +304,47 @@ radius; the face picker misses the hole center and hits nearby material.
 Thickness 6→8 mm, same occurrence ID, undo/redo, saved B-rep reopening,
 duplicate hole, tangent/outside input, stale receipt and shared-profile
 refusals are exercised. No assembly body is added to either fixture.
+
+### Separate blind circular Pocket on a verified rectangular prism
+
+The generic curved Boolean limitation remains. A new explicit adapter
+capability, `RectangularPrismBlindCircle`, implements a constructive native
+cut for a straight rectangular prism aligned with its authored source-plane
+axes, without pre-existing cut geometry. The shared analytic topology
+preflight requires eight distinct box corners, twelve straight edges, six
+oriented planar sides and matches every face's vertices to its nominal
+plane. The circle must clear all sides and leave a floor (at least 0.01 mm
+nominal clearance/floor, minimum diameter 0.2 mm). A stale or unsupported
+shape is refused before modifying geometry.
+
+The worker deep-clones the validated target, constructs a circular cutter
+with exact rational arcs, trims only the positive cap with its reversed
+entrance wire, and joins the inverted cylindrical side and floor faces with
+shared edges. Both closed-manifold and native geometric consistency checks
+must pass. This is not a mesh cut or a relaxed Boolean fallback. Native
+serde JSON parsing now explicitly enables full float round-trip precision
+for curved control points; native topology survives serialization exactly
+in the kernel regressions.
+
+The Native topology workbench exposes **Create blind circular Pocket** using
+X/Y in the original source sketch, diameter and physical blind depth. This
+requires an existing rigid body and a unique verified positive cap. The
+command authors a separate cap-supported circle sketch, reference frame and
+Pocket in one transaction, then uses the normal atomic feature rebuild.
+The cutter travels 0.2 mm beyond its physical depth to start outside the
+surface. The existing cap worker checks the current root plane and native
+cap before dispatching a single-circle blind Pocket through this explicit
+capability; other profiles still use the original Boolean path. The
+original source-profile through-hole workflow is unchanged. No arbitrary
+curved Boolean or multi-cut/cylindrical target claim.
+
+Regression: a 60 × 35 × 6 mm rectangular prism, 4 mm diameter and 2 mm
+depth, on both global and tilted/translated native planes. Exact native
+opening and floor circle radii, preserved outer boundaries, valid closed
+solid, immutable target bytes, saved/reopened geometry and invalid
+tangent/deep/mismatched target rejection are verified by the kernel.
+The desktop test creates a separate Pocket on a rotated occurrence,
+checks actual opening versus floor by projected picking, changes plate
+thickness from 6 to 8 mm while preserving the 2 mm recess, exercises
+undo/redo and saved reopen, and rejects a later too-thin plate without
+publishing a partial batch.

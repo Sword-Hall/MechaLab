@@ -2897,6 +2897,22 @@ impl MechaLabApp {
         }
     }
 
+    #[cfg(feature = "truck-kernel")]
+    fn apply_blind_circle_feature_edit(&mut self,revision:u64,frame:ReferenceFrame,sketch:Sketch,feature:mecha_domain::ExtrudeFeature){
+        if self.busy || self.pending_reconciliation.is_some() || self.pending_feature_recompute.is_some(){
+            self.status="Document busy; inspect again before creating the blind hole.".into();return;
+        }
+        let id=feature.id;
+        match self.session.execute_batch(vec![
+            DocumentCommand::AddReferenceFrame{frame},
+            DocumentCommand::AddSketch{sketch:Box::new(sketch),index:None},
+            DocumentCommand::AddExtrudeFeature{feature:Box::new(feature),index:None},
+        ],revision){
+            Ok(_)=>{self.status="Blind circular Pocket authored; validating the exact native shape.".into();self.request_feature_recompute(id,true);}
+            Err(error)=>self.status=format!("Could not create blind hole: {error}"),
+        }
+    }
+
     fn draw_sketch_workbench(&mut self, ctx: &egui::Context) {
         if !self.show_sketch_workbench {
             return;
@@ -4216,7 +4232,9 @@ impl MechaLabApp {
                             let mut distance_mm = ui
                                 .data_mut(|data| data.get_temp::<f64>(key))
                                 .unwrap_or(feature.distance_m * 1000.0);
-                            ui.label("Depth");
+                            if let Some(support)=self.session.document().sketches.iter().find(|s|s.id==feature.source_sketch_id).and_then(|s|s.extrusion_cap_support.as_ref()){
+                                ui.label(format!("Cutter travel (physical cut {:.3} mm)",(feature.distance_m-support.outside_offset_m)*1000.));
+                            } else {ui.label("Depth");}
                             ui.add_enabled(
                                 can_edit,
                                 egui::DragValue::new(&mut distance_mm)
@@ -5971,6 +5989,7 @@ impl eframe::App for MechaLabApp {
             match action {
                 native_topology_workbench::NativeTopologyAction::Sketch{revision,frame,sketch}=>self.create_fixed_face_sketch(revision,frame,sketch),
                 native_topology_workbench::NativeTopologyAction::ThroughHole{revision,sketch,feature}=>self.apply_through_hole_profile_edit(revision,sketch,feature),
+                native_topology_workbench::NativeTopologyAction::BlindHole{revision,frame,sketch,feature}=>self.apply_blind_circle_feature_edit(revision,frame,sketch,feature),
             }
         }
         self.draw_assembly_workbench(&ctx);

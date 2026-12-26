@@ -135,6 +135,72 @@ pub fn evaluate_pocket_on_plane(
     tolerance: SketchProfileTolerance,
 ) -> Result<BackendShape, PocketEvaluationError> {
     plane.validate()?;
+    let request = validated_pocket_cutter_request(sketch, feature, target_feature, tolerance)?;
+    let cutter_solid = kernel.create_extrusion_on_plane(&request, plane)?;
+    Ok(subtract_pocket_volume(kernel, target_solid, &cutter_solid)?)
+}
+
+/// The caller has already verified the authored terminal cap against the
+/// current native result. A single full-circle blind cut has an explicit
+/// constructive rectangular-prism path; never accept a failed curved Boolean.
+pub(crate) fn evaluate_cap_pocket_on_plane(
+    kernel: &dyn GeometryKernel,
+    sketch: &Sketch,
+    feature: &ExtrudeFeature,
+    target_feature: &ExtrudeFeature,
+    target_solid: &BackendShape,
+    plane: &mecha_geometry::PlaneFrame3,
+    source_plane: mecha_geometry::PlaneFrame3,
+    outside_offset_m: f64,
+    tolerance: SketchProfileTolerance,
+) -> Result<BackendShape, PocketEvaluationError> {
+    plane.validate()?;
+    let request = validated_pocket_cutter_request(sketch, feature, target_feature, tolerance)?;
+    if request.hole_boundaries.is_empty()
+        && let [
+            ProfileSegment2d::CircularArc {
+                center_m,
+                radius_m,
+                sweep_angle_rad,
+                ..
+            },
+        ] = request.outer_boundary.segments.as_slice()
+        && (sweep_angle_rad.abs() - std::f64::consts::TAU).abs() < 1e-9
+    {
+        if !kernel
+            .descriptor()
+            .supports(KernelCapability::RectangularPrismBlindCircle)
+        {
+            return Err(KernelError::UnsupportedCapability(
+                KernelCapability::RectangularPrismBlindCircle,
+            )
+            .into());
+        }
+        let c = plane.map_point(*center_m);
+        let d = std::array::from_fn::<_, 3, _>(|i| c[i] - source_plane.origin_m[i]);
+        let center = [source_plane.x_axis_unit, source_plane.y_axis_unit]
+            .map(|axis| (0..3).map(|i| axis[i] * d[i]).sum());
+        return Ok(kernel.rectangular_prism_blind_circle(
+            target_solid,
+            &mecha_geometry::RectangularPrismBlindCircleRequest {
+                source_plane,
+                prism_height_m: target_feature.distance_m,
+                center_m: center,
+                radius_m: *radius_m,
+                depth_m: feature.distance_m - outside_offset_m,
+            },
+        )?);
+    }
+    let cutter_solid = kernel.create_extrusion_on_plane(&request, plane)?;
+    Ok(subtract_pocket_volume(kernel, target_solid, &cutter_solid)?)
+}
+
+fn validated_pocket_cutter_request(
+    sketch: &Sketch,
+    feature: &ExtrudeFeature,
+    target_feature: &ExtrudeFeature,
+    tolerance: SketchProfileTolerance,
+) -> Result<ExtrudeRequest, PocketEvaluationError> {
     let target_feature_id = match feature.operation {
         ExtrudeOperation::Pocket { target_feature_id } => target_feature_id,
         ExtrudeOperation::NewSolid => return Err(PocketEvaluationError::InvalidFeatureReferences),
@@ -161,9 +227,12 @@ pub fn evaluate_pocket_on_plane(
     }
 
     let analysis = analyze_sketch_profiles(sketch, tolerance)?;
-    let request = pocket_cutter_request(sketch, &analysis, feature.distance_m, tolerance)?;
-    let cutter_solid = kernel.create_extrusion_on_plane(&request, plane)?;
-    Ok(subtract_pocket_volume(kernel, target_solid, &cutter_solid)?)
+    Ok(pocket_cutter_request(
+        sketch,
+        &analysis,
+        feature.distance_m,
+        tolerance,
+    )?)
 }
 
 fn pocket_cutter_request(

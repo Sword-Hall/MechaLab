@@ -605,16 +605,28 @@ pub fn evaluate_feature_snapshot(
                 {
                     return Err(FeatureEvaluationError::InvalidCapSupport);
                 }
+                crate::pocket_feature::evaluate_cap_pocket_on_plane(
+                    kernel,
+                    &snapshot.sketch,
+                    &snapshot.feature,
+                    target_feature,
+                    &target_solid,
+                    &snapshot.plane,
+                    source_plane,
+                    support.outside_offset_m,
+                    profile_tolerance,
+                )?
+            } else {
+                evaluate_pocket_on_plane(
+                    kernel,
+                    &snapshot.sketch,
+                    &snapshot.feature,
+                    target_feature,
+                    &target_solid,
+                    &snapshot.plane,
+                    profile_tolerance,
+                )?
             }
-            evaluate_pocket_on_plane(
-                kernel,
-                &snapshot.sketch,
-                &snapshot.feature,
-                target_feature,
-                &target_solid,
-                &snapshot.plane,
-                profile_tolerance,
-            )?
         }
     };
     let validation = kernel.validate_shape(&solid)?;

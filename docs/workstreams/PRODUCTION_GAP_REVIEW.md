@@ -63,8 +63,11 @@ autocomplete classifier.
    and non-rigid or stale selections are refused.
    An isolated original extrusion now permits an analytic source-profile
    through-hole from a verified end cap, preserving feature identity and
-   thickness following. General curved Boolean/independent hole features,
-   fillets and broader stable dependency remapping remain.
+   thickness following. A separate cap-supported blind circular Pocket now
+   uses a validated constructive native cavity on a straight rectangular
+   prism, with a proper floor and cylinder wall. General curved Boolean,
+   arbitrary/multi-cut targets, fillets and broader stable dependency
+   remapping remain.
 3. **Assembly review and solve:** accurate body/joint constraint-state
    graphics, mate candidate preview, then general nonlinear position solve
    with tested fixed/hinge/slide and closed-chain examples.

@@ -354,6 +354,12 @@ pub(crate) enum NativeTopologyAction {
         frame: mecha_domain::ReferenceFrame,
         sketch: mecha_domain::Sketch,
     },
+    BlindHole {
+        revision: u64,
+        frame: mecha_domain::ReferenceFrame,
+        sketch: mecha_domain::Sketch,
+        feature: mecha_domain::ExtrudeFeature,
+    },
     ThroughHole {
         revision: u64,
         sketch: mecha_domain::Sketch,
@@ -376,6 +382,7 @@ pub(crate) struct NativeTopologyWorkbench {
     datum_offset_mm: f64,
     hole_center_mm: [f64; 2],
     hole_diameter_mm: f64,
+    blind_depth_mm: f64,
 }
 
 impl Key {
@@ -490,6 +497,7 @@ impl NativeTopologyWorkbench {
         self.datum_offset_mm = 0.0;
         self.hole_center_mm = [10.0, 10.0];
         self.hole_diameter_mm = 4.0;
+        self.blind_depth_mm = 2.0;
         let mut candidates = occurrences(session.document(), key.asset);
         self.occurrence = selected_component
             .filter(|id| occurrences(session.document(), key.asset).any(|c| c.id == *id))
@@ -641,6 +649,18 @@ impl NativeTopologyWorkbench {
                             ready.review.through_hole_profile_edit(doc,&reference,occurrence,self.hole_center_mm.map(|v|v*0.001),self.hole_diameter_mm*0.001)) {
                             Ok((sketch,feature))=>draft=Some(NativeTopologyAction::ThroughHole{revision:ready.key.revision,sketch,feature}),
                             Err(e)=>self.error=Some(e.to_string()),
+                        }
+                    }
+                    if cfg!(feature="truck-boolean"){
+                        ui.strong("Separate blind circular Pocket");
+                        ui.weak("Exact rectangular prism only, with an existing rigid body. Depth is measured below the selected terminal cap.");
+                        ui.add(egui::DragValue::new(&mut self.blind_depth_mm).prefix("Blind depth ").suffix(" mm").range(0.01..=1000.0));
+                        if ui.add_enabled(!locked,egui::Button::new("Create blind circular Pocket")).clicked(){
+                            match ready.review.reference(doc,address).and_then(|reference|
+                                ready.review.blind_circle_feature_edit(doc,&reference,occurrence,self.hole_center_mm.map(|v|v*0.001),self.hole_diameter_mm*0.001,self.blind_depth_mm*0.001)){
+                                Ok((frame,sketch,feature))=>draft=Some(NativeTopologyAction::BlindHole{revision:ready.key.revision,frame,sketch,feature}),
+                                Err(e)=>self.error=Some(e.to_string()),
+                            }
                         }
                     }
                     ui.separator();
@@ -1365,6 +1385,299 @@ mod tests {
             NativeTopologyReview::inspect(&reopened, id, &brep, &TruckKernel::new()).unwrap();
         assert_eq!(review.catalog(), ready.review.catalog());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(feature = "truck-boolean")]
+    #[test]
+    fn direct_blind_circular_pocket_preserves_exact_floor_and_parametric_depth() {
+        let mut app = MechaLabApp::default();
+        let ctx = egui::Context::default();
+        let mut profile = Sketch::new("Blind circle plate", None);
+        let points = [[0., 0.], [0.06, 0.], [0.06, 0.035], [0., 0.035], [0., 0.]];
+        profile.entities.extend(points.windows(2).map(|p| {
+            SketchEntity::new(SketchGeometry::LineSegment {
+                start_m: p[0],
+                end_m: p[1],
+            })
+        }));
+        let original = profile.clone();
+        let base = create_extrude_feature(&profile, "Plate", 0.006, Default::default()).unwrap();
+        let base_id = base.id;
+        app.session
+            .execute_batch(
+                vec![
+                    DocumentCommand::AddSketch {
+                        sketch: Box::new(profile),
+                        index: None,
+                    },
+                    DocumentCommand::AddExtrudeFeature {
+                        feature: Box::new(base),
+                        index: None,
+                    },
+                ],
+                app.session.revision(),
+            )
+            .unwrap();
+        let finish = |app: &mut MechaLabApp, id| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                app.poll_feature_recompute();
+                if app
+                    .session
+                    .document()
+                    .extrude_features
+                    .iter()
+                    .find(|f| f.id == id)
+                    .unwrap()
+                    .state
+                    == ExtrudeFeatureState::UpToDate
+                {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline && app.pending_feature_recompute.is_some(),
+                    "{}",
+                    app.status
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        app.request_feature_recompute(base_id, true);
+        finish(&mut app, base_id);
+        let part = app.session.document().components[0].clone();
+        app.session
+            .execute_batch(
+                vec![
+                    DocumentCommand::AddAssemblyBody {
+                        body: mecha_domain::AssemblyBody::new("Plate body", part.id, true),
+                    },
+                    DocumentCommand::SetComponentTransform {
+                        component_id: part.id,
+                        transform: mecha_domain::Transform {
+                            position_m: [0.11, -0.03, 0.02],
+                            rotation_xyzw: [
+                                0.,
+                                0.,
+                                std::f64::consts::FRAC_1_SQRT_2,
+                                std::f64::consts::FRAC_1_SQRT_2,
+                            ],
+                            scale: [1.; 3],
+                        },
+                    },
+                ],
+                app.session.revision(),
+            )
+            .unwrap();
+        let before = app.session.document().clone();
+        let mut panel = NativeTopologyWorkbench::default();
+        panel
+            .request(
+                &app.session,
+                base_id,
+                &app.staged_asset_objects,
+                None,
+                Some(part.id),
+            )
+            .unwrap();
+        wait_for_review(&mut panel, &app.session, &ctx);
+        let ready = panel.ready.as_ref().unwrap();
+        let cap = ready.review.catalog().shells[0]
+            .faces
+            .iter()
+            .position(|f| {
+                f.planar_frame.is_some_and(|p| {
+                    p.normal_unit[2] > 0.999 && (p.origin_m[2] - 0.006).abs() < 1e-9
+                })
+            })
+            .unwrap();
+        let reference = ready
+            .review
+            .reference(&before, topo_address(0, TopologyKind::Face, cap).unwrap())
+            .unwrap();
+        let center = [0.02, 0.015];
+        assert!(
+            ready
+                .review
+                .blind_circle_feature_edit(
+                    &before,
+                    &reference,
+                    part.id,
+                    [0.002, 0.015],
+                    0.004,
+                    0.002
+                )
+                .is_err()
+        );
+        assert!(
+            ready
+                .review
+                .blind_circle_feature_edit(&before, &reference, part.id, center, 0.004, 0.006)
+                .is_err()
+        );
+        let (frame, sketch, feature) = ready
+            .review
+            .blind_circle_feature_edit(&before, &reference, part.id, center, 0.004, 0.002)
+            .unwrap();
+        let pocket_id = feature.id;
+        assert!((feature.distance_m - 0.0022).abs() < 1e-12);
+        assert_eq!(sketch.entities.len(), 1);
+        let revision = app.session.revision();
+        app.apply_blind_circle_feature_edit(
+            revision - 1,
+            frame.clone(),
+            sketch.clone(),
+            feature.clone(),
+        );
+        assert_eq!(app.session.document(), &before);
+        app.apply_blind_circle_feature_edit(revision, frame, sketch, feature);
+        let dirty = app.session.document().clone();
+        assert_eq!(dirty.sketches[0], original);
+        finish(&mut app, pocket_id);
+        let check = |app: &MechaLabApp, z: f64| {
+            let doc = app.session.document();
+            let feature = doc
+                .extrude_features
+                .iter()
+                .find(|f| f.id == pocket_id)
+                .unwrap();
+            let asset = doc
+                .generated_geometry_assets
+                .iter()
+                .find(|a| Some(a.id) == feature.result_geometry_asset_id)
+                .unwrap();
+            let native = app
+                .staged_asset_objects
+                .iter()
+                .find(|o| Some(&o.sha256) == asset.brep_sha256.as_ref())
+                .unwrap();
+            let review =
+                NativeTopologyReview::inspect(doc, pocket_id, native, &TruckKernel::new()).unwrap();
+            let shell = &review.catalog().shells[0];
+            assert_eq!(doc.sketches[0], original);
+            assert!(shell.faces.iter().any(|f| {
+                f.wires.len() == 2
+                    && f.planar_frame
+                        .is_some_and(|p| (p.origin_m[2] - z).abs() < 1e-8)
+            }));
+            assert!(shell.faces.iter().any(|f| f.wires.len() == 1
+                && f.wires[0].len() == 2
+                && f.planar_frame.is_some_and(
+                    |p| (p.origin_m[2] - (z - 0.002)).abs() < 1e-8 && p.normal_unit[2] > 0.999
+                )));
+            for level in [z, z - 0.002] {
+                let rings = shell
+                    .edges
+                    .iter()
+                    .filter_map(|e| e.display_samples_m.as_ref())
+                    .filter(|s| {
+                        s.iter().all(|p| {
+                            (p[2] - level).abs() < 1e-8
+                                && (((p[0] - center[0]).powi(2) + (p[1] - center[1]).powi(2))
+                                    .sqrt()
+                                    - 0.002)
+                                    .abs()
+                                    < 1e-9
+                        })
+                    })
+                    .count();
+                assert!(rings >= 2);
+            }
+            let geom = build_pick_geometry(review.catalog(), TopologyKind::Face).unwrap();
+            let project = |p: [f64; 3]| {
+                Some((
+                    egui::pos2((p[0] * 10000.) as f32, (p[1] * 10000.) as f32),
+                    p[2],
+                ))
+            };
+            let pick = |pos| match pick_face_triangles(&geom.triangles, pos, project).outcome {
+                PickOutcome::Hit(address) => {
+                    shell.faces[address.index as usize]
+                        .planar_frame
+                        .unwrap()
+                        .origin_m[2]
+                }
+                other => panic!("expected planar hit: {other:?}"),
+            };
+            assert!((pick(egui::pos2(200., 150.)) - (z - 0.002)).abs() < 1e-8);
+            assert!((pick(egui::pos2(300., 200.)) - z).abs() < 1e-8);
+        };
+        check(&app, 0.006);
+        let complete = app.session.document().clone();
+        app.session.undo(app.session.revision()).unwrap();
+        assert_eq!(app.session.document(), &dirty);
+        app.session.undo(app.session.revision()).unwrap();
+        assert_eq!(app.session.document(), &before);
+        app.session.redo(app.session.revision()).unwrap();
+        app.session.redo(app.session.revision()).unwrap();
+        assert_eq!(app.session.document(), &complete);
+        let mut thicker = complete.extrude_features[0].clone();
+        thicker.distance_m = 0.008;
+        app.session
+            .execute(
+                DocumentCommand::UpdateExtrudeFeature {
+                    feature: Box::new(thicker),
+                },
+                app.session.revision(),
+            )
+            .unwrap();
+        app.request_feature_recompute(base_id, true);
+        finish(&mut app, pocket_id);
+        check(&app, 0.008);
+        let updated = app.session.document().clone();
+        let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("blind-hole.json");
+        let objects = app
+            .staged_asset_objects
+            .iter()
+            .map(|o| (**o).clone())
+            .collect::<Vec<_>>();
+        mecha_project::save_project_with_assets(&path, &updated, &objects).unwrap();
+        let loaded = mecha_project::load_project(&path).unwrap();
+        assert_eq!(loaded, updated);
+        let id = loaded
+            .extrude_features
+            .iter()
+            .find(|f| f.id == pocket_id)
+            .unwrap()
+            .result_geometry_asset_id
+            .unwrap();
+        let (_, native) = mecha_project::load_project_generated_geometry_brep(&path, id).unwrap();
+        NativeTopologyReview::inspect(&loaded, pocket_id, &native, &TruckKernel::new()).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        // A later thickness reduction would consume the whole floor. No
+        // updated asset can be published, not even the newly staged base.
+        let mut thin = updated.extrude_features[0].clone();
+        thin.distance_m = 0.001;
+        app.session
+            .execute(
+                DocumentCommand::UpdateExtrudeFeature {
+                    feature: Box::new(thin),
+                },
+                app.session.revision(),
+            )
+            .unwrap();
+        let invalid = app.session.document().clone();
+        let mut service = crate::feature_worker::FeatureRecomputeService::start().unwrap();
+        let mut batch =
+            crate::feature_worker::FeatureBatch::start(&app.session, base_id, &mut service)
+                .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            match batch.poll(&app.session, &mut service) {
+                Err(_) => break,
+                Ok(false) => {
+                    assert!(Instant::now() < deadline);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Ok(true) => panic!("invalid blind hole was evaluated"),
+            }
+        }
+        assert_eq!(app.session.document(), &invalid);
+        assert_eq!(
+            invalid.generated_geometry_assets,
+            updated.generated_geometry_assets
+        );
     }
 
     #[cfg(feature = "truck-boolean")]

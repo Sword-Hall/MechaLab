@@ -56,6 +56,7 @@ pub enum KernelCapability {
     BooleanUnion,
     BooleanIntersection,
     BooleanDifference,
+    RectangularPrismBlindCircle,
     ShapeValidation,
     TopologyInspection,
     Tessellation,
@@ -506,6 +507,38 @@ impl ShapeValidation {
     }
 }
 
+/// Exact interior blind circular recess in a proven rectangular prism.
+/// Coordinates are in the authored source-plane basis, with the entrance
+/// at positive end cap height. Implementations must verify the target
+/// geometry, non-contact with sides/bottom, and native output validity.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RectangularPrismBlindCircleRequest {
+    pub source_plane: PlaneFrame3,
+    pub prism_height_m: f64,
+    pub center_m: [f64; 2],
+    pub radius_m: f64,
+    pub depth_m: f64,
+}
+
+impl RectangularPrismBlindCircleRequest {
+    pub fn validate(&self) -> Result<(), KernelError> {
+        self.source_plane.validate()?;
+        if self.center_m.iter().any(|v| !v.is_finite())
+            || !self.prism_height_m.is_finite()
+            || !self.radius_m.is_finite()
+            || !self.depth_m.is_finite()
+            || self.radius_m < 0.0001
+            || self.depth_m < 0.00001
+            || self.prism_height_m - self.depth_m < 0.00001
+        {
+            return Err(KernelError::InvalidRequest(
+                "blind circle requires positive radius/depth and remaining floor thickness".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Object-safe, worker-confined adapter boundary. Implementations own all
 /// native topology and must reject shape handles created by another backend.
 /// A kernel instance and its BackendShape values stay on the worker that owns
@@ -538,6 +571,17 @@ pub trait GeometryKernel {
         left: &BackendShape,
         right: &BackendShape,
     ) -> Result<BackendShape, KernelError>;
+
+    /// Specialized constructive operation, not a general curved Boolean.
+    fn rectangular_prism_blind_circle(
+        &self,
+        _target: &BackendShape,
+        _request: &RectangularPrismBlindCircleRequest,
+    ) -> Result<BackendShape, KernelError> {
+        Err(KernelError::UnsupportedCapability(
+            KernelCapability::RectangularPrismBlindCircle,
+        ))
+    }
 
     fn validate_shape(&self, shape: &BackendShape) -> Result<ShapeValidation, KernelError>;
 

@@ -2,7 +2,7 @@
 //! persistent names across recomputation. The application binds them to a
 //! verified immutable B-rep asset before presenting them as references.
 
-use crate::KernelError;
+use crate::{KernelError, PlaneFrame3, RectangularPrismBlindCircleRequest};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
@@ -199,4 +199,141 @@ impl TopologyCatalog {
             TopologyKind::Face => shell.faces.get(index).map(TopologyElement::Face),
         }
     }
+}
+
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    (0..3).map(|i| a[i] * b[i]).sum()
+}
+fn plane_coordinates(p: [f64; 3], plane: PlaneFrame3) -> [f64; 3] {
+    let d = std::array::from_fn(|i| p[i] - plane.origin_m[i]);
+    [
+        dot3(d, plane.x_axis_unit),
+        dot3(d, plane.y_axis_unit),
+        dot3(d, plane.normal_unit),
+    ]
+}
+fn near3(a: [f64; 3], b: [f64; 3]) -> bool {
+    (0..3).all(|i| (a[i] - b[i]).abs() < 1e-8)
+}
+/// Shared analytic preflight for the direct tool and geometry backend.
+/// The target is deliberately restricted to six planar rectangular sides,
+/// eight distinct corners and twelve straight edges in the source basis.
+pub fn validate_rectangular_prism_blind_circle_target(
+    catalog: &TopologyCatalog,
+    request: &RectangularPrismBlindCircleRequest,
+) -> Result<(), KernelError> {
+    request.validate()?;
+    catalog.validate()?;
+    let fail = || {
+        KernelError::InvalidRequest("blind circle supports only a verified straight rectangular prism without existing cuts".into())
+    };
+    let [shell] = catalog.shells.as_slice() else {
+        return Err(fail());
+    };
+    if shell.vertices_m.len() != 8
+        || shell.edges.len() != 12
+        || shell.faces.len() != 6
+        || shell.edges.iter().any(|e| e.curve != CurveKind::Line)
+    {
+        return Err(fail());
+    }
+    let source = request.source_plane;
+    let vertices = shell
+        .vertices_m
+        .iter()
+        .map(|p| plane_coordinates(*p, source))
+        .collect::<Vec<_>>();
+    let lo = [
+        vertices.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min),
+        vertices.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min),
+        0.,
+    ];
+    let hi = [
+        vertices
+            .iter()
+            .map(|p| p[0])
+            .fold(f64::NEG_INFINITY, f64::max),
+        vertices
+            .iter()
+            .map(|p| p[1])
+            .fold(f64::NEG_INFINITY, f64::max),
+        request.prism_height_m,
+    ];
+    if (0..3).any(|i| hi[i] - lo[i] < 1e-5) {
+        return Err(fail());
+    }
+    let mut corners = std::collections::HashSet::new();
+    let bits = vertices
+        .iter()
+        .map(|p| {
+            let mut b = 0u8;
+            for i in 0..3 {
+                if (p[i] - hi[i]).abs() < 1e-8 {
+                    b |= 1 << i;
+                } else if (p[i] - lo[i]).abs() >= 1e-8 {
+                    return Err(fail());
+                }
+            }
+            if !corners.insert(b) {
+                return Err(fail());
+            }
+            Ok(b)
+        })
+        .collect::<Result<Vec<_>, KernelError>>()?;
+    if shell
+        .edges
+        .iter()
+        .any(|e| (bits[e.vertices[0] as usize] ^ bits[e.vertices[1] as usize]).count_ones() != 1)
+    {
+        return Err(fail());
+    }
+    let mut sides = std::collections::HashSet::new();
+    for f in &shell.faces {
+        if f.wires.len() != 1 || f.wires[0].len() != 4 {
+            return Err(fail());
+        }
+        let p = f.planar_frame.ok_or_else(fail)?;
+        let local_n = [
+            dot3(p.normal_unit, source.x_axis_unit),
+            dot3(p.normal_unit, source.y_axis_unit),
+            dot3(p.normal_unit, source.normal_unit),
+        ];
+        let o = plane_coordinates(p.origin_m, source);
+        let mut found = false;
+        for i in 0..3 {
+            for high in [false, true] {
+                let mut n = [0.; 3];
+                n[i] = if high { 1. } else { -1. };
+                let bound = if high { hi[i] } else { lo[i] };
+                if near3(local_n, n) && (o[i] - bound).abs() < 1e-8 {
+                    if !sides.insert((i, high)) {
+                        return Err(fail());
+                    }
+                    // Every edge vertex on this face belongs to the same nominal side.
+                    for e in &f.wires[0] {
+                        for v in shell.edges[e.edge as usize].vertices {
+                            if (vertices[v as usize][i] - bound).abs() >= 1e-8 {
+                                return Err(fail());
+                            }
+                        }
+                    }
+                    found = true;
+                }
+            }
+        }
+        if !found {
+            return Err(fail());
+        }
+    }
+    // A strictly interior analytic circle cannot meet an outer side or floor.
+    for i in 0..2 {
+        if request.center_m[i] - request.radius_m <= lo[i] + 1e-5
+            || request.center_m[i] + request.radius_m >= hi[i] - 1e-5
+        {
+            return Err(KernelError::InvalidRequest(
+                "blind circle must clear all prism sides".into(),
+            ));
+        }
+    }
+    Ok(())
 }
