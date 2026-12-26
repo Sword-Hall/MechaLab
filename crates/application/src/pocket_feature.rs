@@ -164,12 +164,23 @@ pub(crate) fn evaluate_cap_pocket_on_plane(
     plane: &mecha_geometry::PlaneFrame3,
     source_plane: mecha_geometry::PlaneFrame3,
     outside_offset_m: f64,
+    target_source_sketch: Option<&Sketch>,
     tolerance: SketchProfileTolerance,
 ) -> Result<BackendShape, PocketEvaluationError> {
     plane.validate()?;
     if !feature.valid_blind_circle_depths(sketch) {
         return Err(PocketEvaluationError::InvalidFeatureReferences);
     }
+    let perforated_profile = if let Some(root) = target_source_sketch {
+        let profile =
+            crate::extrude_feature::authored_extrusion_request(root, target_feature, tolerance)
+                .map_err(|e| {
+                    KernelError::InvalidRequest(format!("invalid original cap profile: {e}"))
+                })?;
+        (!profile.hole_boundaries.is_empty()).then_some(profile)
+    } else {
+        None
+    };
     // Multiple disjoint circle profiles have no single cutter solid. They
     // are supported only by this explicitly qualified cap operation.
     let circles = sketch
@@ -216,6 +227,9 @@ pub(crate) fn evaluate_cap_pocket_on_plane(
                 }
             })
             .collect::<Vec<_>>();
+        if let Some(profile) = &perforated_profile {
+            return Ok(kernel.perforated_prism_blind_circles(target_solid, profile, &holes)?);
+        }
         return Ok(kernel.convex_prism_blind_circles(target_solid, &holes)?);
     }
     if !feature.blind_circle_depths.is_empty() {
@@ -246,16 +260,17 @@ pub(crate) fn evaluate_cap_pocket_on_plane(
         let d = std::array::from_fn::<_, 3, _>(|i| c[i] - source_plane.origin_m[i]);
         let center = [source_plane.x_axis_unit, source_plane.y_axis_unit]
             .map(|axis| (0..3).map(|i| axis[i] * d[i]).sum());
-        return Ok(kernel.convex_prism_blind_circle(
-            target_solid,
-            &mecha_geometry::ConvexPrismBlindCircleRequest {
-                source_plane,
-                prism_height_m: target_feature.distance_m,
-                center_m: center,
-                radius_m: *radius_m,
-                depth_m: feature.distance_m - outside_offset_m,
-            },
-        )?);
+        let hole = mecha_geometry::ConvexPrismBlindCircleRequest {
+            source_plane,
+            prism_height_m: target_feature.distance_m,
+            center_m: center,
+            radius_m: *radius_m,
+            depth_m: feature.distance_m - outside_offset_m,
+        };
+        if let Some(profile) = &perforated_profile {
+            return Ok(kernel.perforated_prism_blind_circles(target_solid, profile, &[hole])?);
+        }
+        return Ok(kernel.convex_prism_blind_circle(target_solid, &hole)?);
     }
     let cutter_solid = kernel.create_extrusion_on_plane(&request, plane)?;
     Ok(subtract_pocket_volume(kernel, target_solid, &cutter_solid)?)

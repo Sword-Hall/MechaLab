@@ -366,7 +366,7 @@ authors a single separate Pocket with multiple editable circle entities
 and independently adjustable depths. **Add another blind circle** adds
 a row; the feature is created atomically, with one history entry. This uses existing cap support/profile identity; schema v19 records individual physical depths by stable sketch-entity UUID.
 Ordinary New Solid and non-cap Pocket still refuse disconnected profiles.
-Separate chained cut features, pre-cut base solids and mixed arbitrary
+Separate chained cut features, arbitrary pre-cut base solids and mixed arbitrary
 profiles are not claimed supported.
 
 Kernel regression uses three distinct diameters/depths, verifies all
@@ -404,3 +404,29 @@ results, extra feature consumers, stale or ambiguous native results and
 non-circular groups are refused. The original verified native convex
 prism preflights all proposed cavities before committing an edit. The
 editor is not a general curved Boolean or chained Pocket operation.
+
+### Combine original circular through-holes with blind Pockets
+
+`PerforatedPrismBlindCircles` permits a strictly convex, straight polygon
+extrusion with 1–16 original full-circle inner profile loops and up to 16
+disjoint blind cavities. The exact original authored extrusion request
+and current source plane must reconstruct **byte-identical native B-rep**
+to the immutable upstream solid, including after deserialization. The
+worker carries the matching root source sketch, not just its cap height.
+The topology review only offers the qualified path after the backend
+certifies that equality. No circle is inferred from display samples or
+bounding boxes. Analytic signed distances to every polygon side and
+center-distance margins between every through/blind disk are checked.
+The original through-hole wires and cylindrical faces are left intact;
+the new cavity wires are added to the positive cap with their own exact
+walls and floors. Concave or curved outer profiles, noncircular inner
+loops, prior arbitrary cuts or mismatched source receipts remain refused.
+
+The existing direct blind Pocket and existing group edit controls work
+on this qualified original extrusion, without changing project schema.
+Kernel regression verifies exact through rims and two distinct blind
+floors on both global and tilted/translated source planes, and rejects an
+altered authored source or touching/overlapping disks. Desktop regression
+adds and edits blind circles on a hexagonal plate already containing an
+original through-circle, checks the through-hole remains open at both
+caps, then exercises depth/ thickness changes, undo/redo and save/reopen.

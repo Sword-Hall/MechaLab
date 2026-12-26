@@ -702,7 +702,7 @@ impl NativeTopologyWorkbench {
                     }
                     if cfg!(feature="truck-boolean"){
                         ui.strong("Separate blind circular Pocket");
-                        ui.weak("Exact straight convex polygon prism, with an existing rigid body. Each circle has its own depth measured below the selected terminal cap.");
+                        ui.weak("Exact straight convex polygon prism (including verified circular through-holes), with an existing rigid body. Each blind circle has its own depth.");
                         ui.add(egui::DragValue::new(&mut self.blind_depth_mm).prefix("Blind depth ").suffix(" mm").range(0.01..=1000.0));
                         let mut remove = None;
                         for (i,(center,diameter,depth)) in self.extra_blind_holes_mm.iter_mut().enumerate() {
@@ -1461,6 +1461,7 @@ mod tests {
             false,
             false,
             false,
+            false,
         );
     }
 
@@ -1477,6 +1478,7 @@ mod tests {
                 [0., 0.015],
                 [0.005, 0.],
             ],
+            false,
             false,
             false,
             false,
@@ -1499,6 +1501,7 @@ mod tests {
             true,
             false,
             false,
+            false,
         );
     }
 
@@ -1517,6 +1520,7 @@ mod tests {
             ],
             true,
             true,
+            false,
             false,
         );
     }
@@ -1537,6 +1541,27 @@ mod tests {
             true,
             true,
             true,
+            false,
+        );
+    }
+
+    #[cfg(feature = "truck-boolean")]
+    #[test]
+    fn through_and_blind_holes_on_same_prism_survive_group_edit() {
+        exercise_blind_circular_pocket(
+            &[
+                [0.005, 0.],
+                [0.055, 0.],
+                [0.06, 0.015],
+                [0.055, 0.035],
+                [0.005, 0.035],
+                [0., 0.015],
+                [0.005, 0.],
+            ],
+            true,
+            true,
+            true,
+            true,
         );
     }
 
@@ -1546,6 +1571,7 @@ mod tests {
         grouped: bool,
         independent: bool,
         edit_group: bool,
+        perforated: bool,
     ) {
         let mut app = MechaLabApp::default();
         let ctx = egui::Context::default();
@@ -1556,6 +1582,14 @@ mod tests {
                 end_m: p[1],
             })
         }));
+        if perforated {
+            profile
+                .entities
+                .push(SketchEntity::new(SketchGeometry::Circle {
+                    center_m: [0.012, 0.013],
+                    radius_m: 0.002,
+                }));
+        }
         let original = profile.clone();
         let base = create_extrude_feature(&profile, "Plate", 0.006, Default::default()).unwrap();
         let base_id = base.id;
@@ -1670,6 +1704,21 @@ mod tests {
                 .blind_circle_feature_edit(&before, &reference, part.id, center, 0.004, 0.006)
                 .is_err()
         );
+        if perforated {
+            assert!(
+                ready
+                    .review
+                    .blind_circle_feature_edit(
+                        &before,
+                        &reference,
+                        part.id,
+                        [0.014, 0.013],
+                        0.004,
+                        0.002
+                    )
+                    .is_err()
+            );
+        }
         let mut holes = vec![(center, 0.004)];
         if grouped {
             holes.push(([0.04, 0.025], 0.006));
@@ -1753,7 +1802,7 @@ mod tests {
             let shell = &review.catalog().shells[0];
             assert_eq!(doc.sketches[0], original);
             assert!(shell.faces.iter().any(|f| {
-                f.wires.len() == holes.len() + 1
+                f.wires.len() == holes.len() + 1 + usize::from(perforated)
                     && f.planar_frame
                         .is_some_and(|p| (p.origin_m[2] - z).abs() < 1e-8)
             }));
@@ -1771,6 +1820,24 @@ mod tests {
                     p[2],
                 ))
             };
+            if perforated {
+                assert_eq!(
+                    pick_face_triangles(&geom.triangles, egui::pos2(120., 130.), project).outcome,
+                    PickOutcome::Miss
+                );
+                for level in [0., z] {
+                    assert!(
+                        shell
+                            .edges
+                            .iter()
+                            .filter_map(|e| e.display_samples_m.as_ref())
+                            .filter(|samples| samples.iter().all(|p| (p[2] - level).abs() < 1e-8
+                                && ((p[0] - 0.012).hypot(p[1] - 0.013) - 0.002).abs() < 1e-9))
+                            .count()
+                            >= 2
+                    );
+                }
+            }
             let pick = |pos| match pick_face_triangles(&geom.triangles, pos, project).outcome {
                 PickOutcome::Hit(address) => {
                     shell.faces[address.index as usize]
@@ -2604,6 +2671,7 @@ mod tests {
                 plane: local_plane,
                 target_feature: Some(changed_target),
                 target_plane: Some(native.sketch_plane().to_kernel_frame().unwrap()),
+                target_source_sketch: None,
                 target_brep: Some(mecha_application::geometry::SerializedShape {
                     backend_id: mecha_application::geometry::BackendId::new(
                         old_asset.brep_kernel_id.clone().unwrap(),
@@ -2887,6 +2955,7 @@ mod tests {
                     plane: native_plane,
                     target_feature: Some(root),
                     target_plane: Some(new_source.sketch_plane().to_kernel_frame().unwrap()),
+                    target_source_sketch: None,
                     target_brep: Some(mecha_application::geometry::SerializedShape {
                         backend_id: mecha_application::geometry::BackendId::new(
                             asset.brep_kernel_id.clone().unwrap(),

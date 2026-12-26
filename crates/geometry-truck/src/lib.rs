@@ -84,6 +84,7 @@ impl TruckKernel {
             KernelCapability::RectangularPrismBlindCircle,
             KernelCapability::ConvexPrismBlindCircle,
             KernelCapability::ConvexPrismBlindCircles,
+            KernelCapability::PerforatedPrismBlindCircles,
             KernelCapability::ShapeValidation,
             KernelCapability::TopologyInspection,
             KernelCapability::Tessellation,
@@ -388,75 +389,40 @@ impl GeometryKernel for TruckKernel {
         }
         let catalog = self.inspect_topology(target)?;
         mecha_geometry::topology::validate_convex_prism_blind_circles_target(&catalog, requests)?;
-        let source = requests[0].source_plane;
-        let height = requests[0].prism_height_m;
-        let mut inward = source;
-        for i in 0..3 {
-            inward.origin_m[i] += source.normal_unit[i] * height;
-            inward.y_axis_unit[i] = -source.y_axis_unit[i];
-            inward.normal_unit[i] = -source.normal_unit[i];
-        }
-        // Fresh topology: never mutate the original asset or its shared edges.
-        let base = builder::clone(self.truck_shape(target)?);
-        let on_cap = |f: &Face| is_positive_cap(f, source, height);
-        let mut mouths = base.boundaries()[0].iter().filter(|f| on_cap(f));
-        let mouth = mouths.next().ok_or(KernelError::InvalidKernelResult)?;
-        if mouths.next().is_some() {
+        self.construct_blind_circles(target, requests)
+    }
+
+    fn verify_perforated_prism(
+        &self,
+        target: &BackendShape,
+        profile: &ExtrudeRequest,
+        plane: &PlaneFrame3,
+    ) -> Result<(), KernelError> {
+        mecha_geometry::topology::validate_perforated_prism_profile(profile, &[])?;
+        if !self.validate_shape(target)?.is_valid {
             return Err(KernelError::InvalidKernelResult);
         }
-        let mut wires = mouth.boundaries();
-        let mut faces = base.boundaries()[0]
-            .iter()
-            .filter(|f| !on_cap(f))
-            .cloned()
-            .collect::<Vec<_>>();
-        for request in requests {
-            let cutter_request = ExtrudeRequest {
-                outer_boundary: mecha_geometry::ProfileLoop2d {
-                    segments: vec![mecha_geometry::ProfileSegment2d::CircularArc {
-                        center_m: [request.center_m[0], -request.center_m[1]],
-                        radius_m: request.radius_m,
-                        start_angle_rad: 0.0,
-                        sweep_angle_rad: std::f64::consts::TAU,
-                    }],
-                },
-                hole_boundaries: vec![],
-                direction_unit: [0., 0., 1.],
-                distance_m: request.depth_m,
-                linear_tolerance_m: 1e-7,
-            };
-            let cutter = self.create_extrusion_on_plane(&cutter_request, &inward)?;
-            let cutter = self.truck_shape(&cutter)?;
-            let mut cutters = cutter.boundaries()[0].iter().filter(|f| on_cap(f));
-            let entrance = cutters.next().ok_or(KernelError::InvalidKernelResult)?;
-            if cutters.next().is_some() || entrance.boundaries().len() != 1 {
-                return Err(KernelError::InvalidKernelResult);
-            }
-            wires.push(entrance.boundaries()[0].inverse());
-            faces.extend(
-                cutter.boundaries()[0]
-                    .iter()
-                    .filter(|f| !on_cap(f))
-                    .map(Face::inverse),
-            );
+        let expected = self.create_extrusion_on_plane(profile, plane)?;
+        if self.serialize_shape(target)? != self.serialize_shape(&expected)? {
+            return Err(KernelError::InvalidRequest(
+                "native perforated prism does not match the exact authored extrusion".into(),
+            ));
         }
-        // All nonintersecting entrance wires are trimmed at once; each
-        // shares its actual edges with its own inverted cavity walls.
-        let trimmed = Face::try_new(wires, mouth.oriented_surface())
-            .map_err(|e| KernelError::BackendFailure(format!("blind circle cap trim: {e}")))?;
-        // Preserve the single-hole serialized face ordering.
-        faces.insert(base.boundaries()[0].len() - 1, trimmed);
-        let shell = faces.into_iter().collect();
-        let solid = TruckSolid::try_new(vec![shell])
-            .map_err(|e| KernelError::BackendFailure(format!("blind circle topology: {e}")))?;
-        if !solid.is_geometric_consistent() {
-            return Err(KernelError::InvalidKernelResult);
-        }
-        let result = BackendShape::new(self.backend_id.clone(), solid);
-        if !self.validate_shape(&result)?.is_valid {
-            return Err(KernelError::InvalidKernelResult);
-        }
-        Ok(result)
+        Ok(())
+    }
+
+    fn perforated_prism_blind_circles(
+        &self,
+        target: &BackendShape,
+        profile: &ExtrudeRequest,
+        requests: &[ConvexPrismBlindCircleRequest],
+    ) -> Result<BackendShape, KernelError> {
+        let first = requests
+            .first()
+            .ok_or_else(|| KernelError::InvalidRequest("no blind circles".into()))?;
+        mecha_geometry::topology::validate_perforated_prism_profile(profile, requests)?;
+        self.verify_perforated_prism(target, profile, &first.source_plane)?;
+        self.construct_blind_circles(target, requests)
     }
 
     fn validate_shape(&self, shape: &BackendShape) -> Result<ShapeValidation, KernelError> {
@@ -779,6 +745,84 @@ impl GeometryKernel for TruckKernel {
             .map_err(|_| KernelError::InvalidSerializedShape)?;
         resolve_intersections(&solid)?;
         Ok(BackendShape::new(self.backend_id.clone(), solid))
+    }
+}
+
+impl TruckKernel {
+    fn construct_blind_circles(
+        &self,
+        target: &BackendShape,
+        requests: &[ConvexPrismBlindCircleRequest],
+    ) -> Result<BackendShape, KernelError> {
+        let source = requests[0].source_plane;
+        let height = requests[0].prism_height_m;
+        let mut inward = source;
+        for i in 0..3 {
+            inward.origin_m[i] += source.normal_unit[i] * height;
+            inward.y_axis_unit[i] = -source.y_axis_unit[i];
+            inward.normal_unit[i] = -source.normal_unit[i];
+        }
+        // Fresh topology: never mutate the original asset or its shared edges.
+        let base = builder::clone(self.truck_shape(target)?);
+        let on_cap = |f: &Face| is_positive_cap(f, source, height);
+        let mut mouths = base.boundaries()[0].iter().filter(|f| on_cap(f));
+        let mouth = mouths.next().ok_or(KernelError::InvalidKernelResult)?;
+        if mouths.next().is_some() {
+            return Err(KernelError::InvalidKernelResult);
+        }
+        let mut wires = mouth.boundaries();
+        let mut faces = base.boundaries()[0]
+            .iter()
+            .filter(|f| !on_cap(f))
+            .cloned()
+            .collect::<Vec<_>>();
+        for request in requests {
+            let cutter_request = ExtrudeRequest {
+                outer_boundary: mecha_geometry::ProfileLoop2d {
+                    segments: vec![mecha_geometry::ProfileSegment2d::CircularArc {
+                        center_m: [request.center_m[0], -request.center_m[1]],
+                        radius_m: request.radius_m,
+                        start_angle_rad: 0.0,
+                        sweep_angle_rad: std::f64::consts::TAU,
+                    }],
+                },
+                hole_boundaries: vec![],
+                direction_unit: [0., 0., 1.],
+                distance_m: request.depth_m,
+                linear_tolerance_m: 1e-7,
+            };
+            let cutter = self.create_extrusion_on_plane(&cutter_request, &inward)?;
+            let cutter = self.truck_shape(&cutter)?;
+            let mut cutters = cutter.boundaries()[0].iter().filter(|f| on_cap(f));
+            let entrance = cutters.next().ok_or(KernelError::InvalidKernelResult)?;
+            if cutters.next().is_some() || entrance.boundaries().len() != 1 {
+                return Err(KernelError::InvalidKernelResult);
+            }
+            wires.push(entrance.boundaries()[0].inverse());
+            faces.extend(
+                cutter.boundaries()[0]
+                    .iter()
+                    .filter(|f| !on_cap(f))
+                    .map(Face::inverse),
+            );
+        }
+        // All nonintersecting entrance wires are trimmed at once; each
+        // shares its actual edges with its own inverted cavity walls.
+        let trimmed = Face::try_new(wires, mouth.oriented_surface())
+            .map_err(|e| KernelError::BackendFailure(format!("blind circle cap trim: {e}")))?;
+        // Preserve the single-hole serialized face ordering.
+        faces.insert(base.boundaries()[0].len() - 1, trimmed);
+        let shell = faces.into_iter().collect();
+        let solid = TruckSolid::try_new(vec![shell])
+            .map_err(|e| KernelError::BackendFailure(format!("blind circle topology: {e}")))?;
+        if !solid.is_geometric_consistent() {
+            return Err(KernelError::InvalidKernelResult);
+        }
+        let result = BackendShape::new(self.backend_id.clone(), solid);
+        if !self.validate_shape(&result)?.is_valid {
+            return Err(KernelError::InvalidKernelResult);
+        }
+        Ok(result)
     }
 }
 
@@ -1471,6 +1515,132 @@ mod tests {
                 .is_err()
         );
         assert_eq!(kernel.serialize_shape(&target).unwrap(), original);
+    }
+
+    #[test]
+    fn perforated_prism_blind_cavities_verify_exact_source_and_keep_through_rims() {
+        let kernel = TruckKernel::new();
+        let mut profile = ExtrudeRequest {
+            outer_boundary: rectangle(0., 0., 0.06, 0.035),
+            hole_boundaries: vec![],
+            direction_unit: [0., 0., 1.],
+            distance_m: 0.006,
+            linear_tolerance_m: 1e-7,
+        };
+        profile.hole_boundaries.push(ProfileLoop2d {
+            segments: vec![ProfileSegment2d::CircularArc {
+                center_m: [0.012, 0.013],
+                radius_m: 0.002,
+                start_angle_rad: 0.,
+                sweep_angle_rad: -std::f64::consts::TAU,
+            }],
+        });
+        let angle = 0.7_f64;
+        for plane in [
+            PlaneFrame3::IDENTITY,
+            PlaneFrame3 {
+                origin_m: [0.014, -0.009, 0.025],
+                x_axis_unit: [1., 0., 0.],
+                y_axis_unit: [0., angle.cos(), angle.sin()],
+                normal_unit: [0., -angle.sin(), angle.cos()],
+            },
+        ] {
+            let target = kernel.create_extrusion_on_plane(&profile, &plane).unwrap();
+            let original = kernel.serialize_shape(&target).unwrap();
+            let reopened = kernel.deserialize_shape(&original).unwrap();
+            kernel
+                .verify_perforated_prism(&reopened, &profile, &plane)
+                .unwrap();
+            let hole = ConvexPrismBlindCircleRequest {
+                source_plane: plane,
+                prism_height_m: 0.006,
+                center_m: [0.03, 0.02],
+                radius_m: 0.003,
+                depth_m: 0.002,
+            };
+            let hole2 = ConvexPrismBlindCircleRequest {
+                center_m: [0.045, 0.023],
+                radius_m: 0.002,
+                depth_m: 0.003,
+                ..hole
+            };
+            let result = kernel
+                .perforated_prism_blind_circles(&reopened, &profile, &[hole, hole2])
+                .unwrap();
+            assert!(kernel.validate_shape(&result).unwrap().is_valid);
+            let catalog = kernel.inspect_topology(&result).unwrap();
+            let shell = &catalog.shells[0];
+            assert!(shell.faces.iter().any(|f| f.wires.len() == 4
+                && f.planar_frame.is_some_and(|p| {
+                    (plane_coordinates(p.origin_m, plane)[2] - 0.006).abs() < 1e-8
+                })));
+            assert!(shell.faces.iter().any(|f| {
+                f.wires.len() == 2
+                    && f.planar_frame
+                        .is_some_and(|p| plane_coordinates(p.origin_m, plane)[2].abs() < 1e-8)
+            }));
+            for (center, radius, levels) in [
+                ([0.012, 0.013], 0.002, [0., 0.006]),
+                (hole.center_m, hole.radius_m, [0.004, 0.006]),
+                (hole2.center_m, hole2.radius_m, [0.003, 0.006]),
+            ] {
+                for z in levels {
+                    assert!(
+                        shell
+                            .edges
+                            .iter()
+                            .filter_map(|e| e.display_samples_m.as_ref())
+                            .filter(|s| s.iter().all(|p| {
+                                let q = plane_coordinates(*p, plane);
+                                (q[2] - z).abs() < 1e-8
+                                    && ((q[0] - center[0]).hypot(q[1] - center[1]) - radius).abs()
+                                        < 1e-9
+                            }))
+                            .count()
+                            >= 2
+                    );
+                }
+            }
+            let conflicting = ConvexPrismBlindCircleRequest {
+                center_m: [0.016, 0.013],
+                ..hole
+            };
+            assert!(
+                kernel
+                    .perforated_prism_blind_circles(&reopened, &profile, &[conflicting])
+                    .is_err()
+            );
+            let mut incorrect = profile.clone();
+            incorrect.hole_boundaries[0] = ProfileLoop2d {
+                segments: vec![ProfileSegment2d::CircularArc {
+                    center_m: [0.013, 0.013],
+                    radius_m: 0.002,
+                    start_angle_rad: 0.,
+                    sweep_angle_rad: -std::f64::consts::TAU,
+                }],
+            };
+            assert!(
+                kernel
+                    .perforated_prism_blind_circles(&reopened, &incorrect, &[hole])
+                    .is_err()
+            );
+            assert!(
+                kernel
+                    .perforated_prism_blind_circles(&result, &profile, &[hole])
+                    .is_err()
+            );
+            assert_eq!(kernel.serialize_shape(&reopened).unwrap(), original);
+            assert_eq!(
+                kernel
+                    .inspect_topology(
+                        &kernel
+                            .deserialize_shape(&kernel.serialize_shape(&result).unwrap())
+                            .unwrap()
+                    )
+                    .unwrap(),
+                catalog
+            );
+        }
     }
 
     #[cfg(feature = "boolean-ops")]

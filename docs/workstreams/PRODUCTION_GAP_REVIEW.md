@@ -69,7 +69,9 @@ autocomplete classifier.
    can contain 1–16 disjoint editable circles with individually adjustable
    depth, bound to source sketch entity IDs in schema v19. Existing isolated
    circular Pocket groups may add, move, resize or remove circles while
-   preserving retained identities and the source/Pocket feature history. General curved Boolean,
+   preserving retained identities and the source/Pocket feature history.
+   Original analytic circular through-holes may coexist with blind cavities
+   after exact native/source verification and analytic disk separation. General curved Boolean,
    multi-cut chains on pre-cut targets, fillets and broader stable dependency
    remapping remain.
 3. **Assembly review and solve:** accurate body/joint constraint-state

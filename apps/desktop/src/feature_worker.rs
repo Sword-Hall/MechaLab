@@ -652,6 +652,7 @@ fn make_snapshot(
         plane,
         target_feature: None,
         target_plane: None,
+        target_source_sketch: None,
         target_brep: None,
     };
     if let ExtrudeOperation::Pocket { target_feature_id } = feature.operation {
@@ -687,6 +688,14 @@ fn make_snapshot(
             return Err("Native Pocket target failed verification".to_owned());
         }
         if sketch.extrusion_cap_support.is_some() {
+            snapshot.target_source_sketch = Some(
+                inputs
+                    .sketches
+                    .iter()
+                    .find(|s| s.id == target.source_sketch_id)
+                    .ok_or("Missing authored cap source sketch")?
+                    .clone(),
+            );
             snapshot.target_plane = Some(
                 *planes
                     .get(&target_feature_id)
@@ -1035,6 +1044,7 @@ mod tests {
             plane: PlaneFrame3::IDENTITY,
             target_feature: None,
             target_plane: None,
+            target_source_sketch: None,
             target_brep: None,
         };
         FeatureWorkerJob {

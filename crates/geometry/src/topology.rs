@@ -462,6 +462,127 @@ pub fn validate_convex_prism_blind_circles_target(
     Ok(())
 }
 
+/// Analytic profile proof for perforated convex prisms. This does not
+/// certify the native target; the backend must independently compare it
+/// to a freshly constructed native solid from the exact profile and plane.
+/// Return only disjoint strictly interior disks; no sampled edge fitting.
+pub fn validate_perforated_prism_profile(
+    profile: &crate::ExtrudeRequest,
+    requests: &[ConvexPrismBlindCircleRequest],
+) -> Result<(), KernelError> {
+    use crate::ProfileSegment2d;
+    let fail = || {
+        KernelError::InvalidRequest("requires a straight strictly convex polygon with 1–16 circular through-holes and disjoint blind circles".into())
+    };
+    profile.validate()?;
+    if profile.direction_unit != [0., 0., 1.]
+        || !(1..=16).contains(&profile.hole_boundaries.len())
+        || !(3..=256).contains(&profile.outer_boundary.segments.len())
+        || requests.len() > 16
+    {
+        return Err(fail());
+    }
+    let vertices = profile
+        .outer_boundary
+        .segments
+        .iter()
+        .map(|seg| match seg {
+            ProfileSegment2d::Line { start_m, end_m } => Ok((*start_m, *end_m)),
+            _ => Err(fail()),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let n = vertices.len();
+    // Profile validation may accept tolerance-closed joints. This
+    // constructive special case demands essentially exact endpoints.
+    for i in 0..n {
+        let a = vertices[i].1;
+        let b = vertices[(i + 1) % n].0;
+        if (a[0] - b[0]).hypot(a[1] - b[1]) >= 1e-8 {
+            return Err(fail());
+        }
+    }
+    let mut points = vertices.iter().map(|(a, _)| *a).collect::<Vec<_>>();
+    let area: f64 = (0..n)
+        .map(|i| {
+            let a = points[i];
+            let b = points[(i + 1) % n];
+            a[0] * b[1] - a[1] * b[0]
+        })
+        .sum();
+    if !area.is_finite() || area.abs() < 1e-16 {
+        return Err(fail());
+    }
+    if area < 0. {
+        points.reverse();
+    }
+    let mut disks = Vec::new();
+    for hole in &profile.hole_boundaries {
+        let [
+            ProfileSegment2d::CircularArc {
+                center_m,
+                radius_m,
+                sweep_angle_rad,
+                ..
+            },
+        ] = hole.segments.as_slice()
+        else {
+            return Err(fail());
+        };
+        if (sweep_angle_rad.abs() - std::f64::consts::TAU).abs() > 1e-9 || *radius_m < 0.0001 {
+            return Err(fail());
+        }
+        disks.push((*center_m, *radius_m));
+    }
+    for r in requests {
+        r.validate()?;
+        if r.prism_height_m != profile.distance_m
+            || requests
+                .first()
+                .is_some_and(|first| first.source_plane != r.source_plane)
+        {
+            return Err(fail());
+        }
+        disks.push((r.center_m, r.radius_m));
+    }
+    for i in 0..n {
+        let a = points[i];
+        let j = (i + 1) % n;
+        let b = points[j];
+        let dx = b[0] - a[0];
+        let dy = b[1] - a[1];
+        let len = dx.hypot(dy);
+        if !len.is_finite() || len < 1e-5 {
+            return Err(fail());
+        }
+        let distance = |p: [f64; 2]| (-dy / len) * (p[0] - a[0]) + (dx / len) * (p[1] - a[1]);
+        if (0..n).any(|k| {
+            let d = distance(points[k]);
+            k != i && k != j && (!d.is_finite() || d <= 1e-8)
+        }) {
+            return Err(fail());
+        }
+        for &(c, r) in &disks {
+            let d = distance(c);
+            if !d.is_finite() || d <= r + 1e-5 {
+                return Err(KernelError::InvalidRequest(
+                    "all through and blind circles must clear the actual polygon sides".into(),
+                ));
+            }
+        }
+    }
+    for (i, (c, r)) in disks.iter().enumerate() {
+        for (other, r2) in &disks[..i] {
+            let d = (c[0] - other[0]).hypot(c[1] - other[1]);
+            if !d.is_finite() || d <= r + r2 + 1e-5 {
+                return Err(KernelError::InvalidRequest(
+                    "through and blind circles must not overlap or touch".into(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Shared analytic preflight for the direct tool and geometry backend.
 /// The target is deliberately restricted to six planar rectangular sides,
 /// eight distinct corners and twelve straight edges in the source basis.

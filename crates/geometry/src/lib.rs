@@ -59,6 +59,7 @@ pub enum KernelCapability {
     RectangularPrismBlindCircle,
     ConvexPrismBlindCircle,
     ConvexPrismBlindCircles,
+    PerforatedPrismBlindCircles,
     ShapeValidation,
     TopologyInspection,
     Tessellation,
@@ -607,6 +608,31 @@ pub trait GeometryKernel {
     ) -> Result<BackendShape, KernelError> {
         Err(KernelError::UnsupportedCapability(
             KernelCapability::ConvexPrismBlindCircles,
+        ))
+    }
+
+    /// Verify an immutable native target exactly matches its authored
+    /// straight extrusion with disjoint analytic circular through-holes.
+    fn verify_perforated_prism(
+        &self,
+        _target: &BackendShape,
+        _profile: &ExtrudeRequest,
+        _plane: &PlaneFrame3,
+    ) -> Result<(), KernelError> {
+        Err(KernelError::UnsupportedCapability(
+            KernelCapability::PerforatedPrismBlindCircles,
+        ))
+    }
+
+    /// Qualified circular blind cavities in that same verified solid.
+    fn perforated_prism_blind_circles(
+        &self,
+        _target: &BackendShape,
+        _profile: &ExtrudeRequest,
+        _requests: &[ConvexPrismBlindCircleRequest],
+    ) -> Result<BackendShape, KernelError> {
+        Err(KernelError::UnsupportedCapability(
+            KernelCapability::PerforatedPrismBlindCircles,
         ))
     }
 

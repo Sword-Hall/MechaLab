@@ -42,6 +42,8 @@ pub struct NativeTopologyReference {
 pub struct NativeTopologyReview {
     identity: ResultIdentity,
     catalog: TopologyCatalog,
+    // Present only after the backend certifies exact native/source equality.
+    perforated_profile: Option<(mecha_geometry::ExtrudeRequest, mecha_geometry::PlaneFrame3)>,
 }
 
 /// Editable hole geometry in the existing Pocket sketch's local basis.
@@ -173,7 +175,61 @@ impl NativeTopologyReview {
         }
         let catalog = kernel.inspect_topology(&shape)?;
         catalog.validate()?;
-        Ok(Self { identity, catalog })
+        let perforated_profile = (|| {
+            let feature = document
+                .extrude_features
+                .iter()
+                .find(|f| f.id == feature_id)?;
+            let sketch = document
+                .sketches
+                .iter()
+                .find(|s| s.id == feature.source_sketch_id)?;
+            let profile = crate::extrude_feature::authored_extrusion_request(
+                sketch,
+                feature,
+                Default::default(),
+            )
+            .ok()?;
+            if profile.hole_boundaries.is_empty() {
+                return None;
+            }
+            let plane = crate::sketch_placement::resolve_sketch_plane(
+                document,
+                feature.source_reference_frame_id,
+            )
+            .ok()?;
+            kernel
+                .verify_perforated_prism(&shape, &profile, &plane)
+                .ok()?;
+            Some((profile, plane))
+        })();
+        Ok(Self {
+            identity,
+            catalog,
+            perforated_profile,
+        })
+    }
+
+    fn preflight_blind_circles(
+        &self,
+        requests: &[mecha_geometry::ConvexPrismBlindCircleRequest],
+    ) -> Result<(), KernelError> {
+        if requests.is_empty() {
+            return Err(KernelError::InvalidRequest("no blind circles".into()));
+        }
+        if let Some((profile, plane)) = &self.perforated_profile {
+            if requests.iter().any(|r| r.source_plane != *plane) {
+                return Err(KernelError::InvalidRequest(
+                    "perforated native source plane changed".into(),
+                ));
+            }
+            mecha_geometry::topology::validate_perforated_prism_profile(profile, requests)
+        } else {
+            mecha_geometry::topology::validate_convex_prism_blind_circles_target(
+                &self.catalog,
+                requests,
+            )
+        }
     }
 
     pub fn catalog(&self) -> &TopologyCatalog {
@@ -618,10 +674,7 @@ impl NativeTopologyReview {
                 },
             )
             .collect::<Vec<_>>();
-        mecha_geometry::topology::validate_convex_prism_blind_circles_target(
-            &self.catalog,
-            &requests,
-        )?;
+        self.preflight_blind_circles(&requests)?;
         sketch.name = "Blind circular Pocket profile".into();
         let inverse =
             crate::sketch_placement::RigidTransform::from_transform(&frame.transform)?.inverse();
@@ -851,10 +904,7 @@ impl NativeTopologyReview {
                 "circle profile identity does not match history".into(),
             ));
         }
-        mecha_geometry::topology::validate_convex_prism_blind_circles_target(
-            &self.catalog,
-            &Self::group_requests(source, plane, height, &rows),
-        )?;
+        self.preflight_blind_circles(&Self::group_requests(source, plane, height, &rows))?;
         Ok(rows)
     }
 
@@ -868,10 +918,7 @@ impl NativeTopologyReview {
     ) -> Result<(mecha_domain::Sketch, mecha_domain::ExtrudeFeature), NativeTopologyError> {
         self.existing_blind_group_rows(document)?;
         let (old, sketch, source, plane, height) = self.editable_blind_group(document)?;
-        mecha_geometry::topology::validate_convex_prism_blind_circles_target(
-            &self.catalog,
-            &Self::group_requests(source, plane, height, rows),
-        )?;
+        self.preflight_blind_circles(&Self::group_requests(source, plane, height, rows))?;
         let offset = sketch
             .extrusion_cap_support
             .as_ref()

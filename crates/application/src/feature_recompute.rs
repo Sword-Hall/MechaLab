@@ -434,6 +434,8 @@ pub struct FeatureEvaluationSnapshot {
     pub target_feature: Option<ExtrudeFeature>,
     /// Current authored root plane in native coordinates for moving caps.
     pub target_plane: Option<PlaneFrame3>,
+    /// Authoritative source sketch of the original cap extrusion.
+    pub target_source_sketch: Option<Sketch>,
     pub target_brep: Option<SerializedShape>,
 }
 
@@ -531,6 +533,7 @@ pub fn evaluate_feature_snapshot(
             if snapshot.sketch.extrusion_cap_support.is_some()
                 || snapshot.target_feature.is_some()
                 || snapshot.target_plane.is_some()
+                || snapshot.target_source_sketch.is_some()
                 || snapshot.target_brep.is_some()
             {
                 return Err(FeatureEvaluationError::InvalidPocketTarget);
@@ -620,6 +623,7 @@ pub fn evaluate_feature_snapshot(
                     &snapshot.plane,
                     source_plane,
                     support.outside_offset_m,
+                    snapshot.target_source_sketch.as_ref(),
                     profile_tolerance,
                 )?
             } else {
@@ -1179,6 +1183,7 @@ mod tests {
                 plane: PlaneFrame3::IDENTITY,
                 target_feature: None,
                 target_plane: None,
+                target_source_sketch: None,
                 target_brep: None,
             },
             crate::SketchProfileTolerance::default(),
@@ -1226,6 +1231,7 @@ mod tests {
                 plane: PlaneFrame3::IDENTITY,
                 target_feature: None,
                 target_plane: None,
+                target_source_sketch: None,
                 target_brep: None,
             },
             crate::SketchProfileTolerance::default(),
@@ -1295,6 +1301,7 @@ mod tests {
                     plane: PlaneFrame3::IDENTITY,
                     target_feature: None,
                     target_plane: None,
+                    target_source_sketch: None,
                     target_brep: None,
                 },
                 crate::SketchProfileTolerance::default(),
@@ -1476,6 +1483,7 @@ mod tests {
                 plane: PlaneFrame3::IDENTITY,
                 target_feature: None,
                 target_plane: None,
+                target_source_sketch: None,
                 target_brep: None,
             },
             crate::SketchProfileTolerance::default(),

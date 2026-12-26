@@ -163,23 +163,7 @@ pub fn evaluate_extrude_on_plane(
     tolerance: SketchProfileTolerance,
 ) -> Result<BackendShape, ExtrudeFeatureEvaluationError> {
     plane.validate()?;
-    if feature.operation != ExtrudeOperation::NewSolid {
-        return Err(ExtrudeFeatureEvaluationError::NotNewSolid);
-    }
-    if feature.source_sketch_id != sketch.id
-        || feature.source_reference_frame_id != sketch.reference_frame_id
-    {
-        return Err(ExtrudeFeatureEvaluationError::InvalidFeatureReferences);
-    }
-    let current_definition =
-        create_extrude_feature(sketch, feature.name.clone(), feature.distance_m, tolerance)?;
-    if current_definition.profile_entity_ids != feature.profile_entity_ids
-        || current_definition.profile_signature_sha256 != feature.profile_signature_sha256
-    {
-        return Err(ExtrudeFeatureEvaluationError::ProfileChanged);
-    }
-    let analysis = analyze_sketch_profiles(sketch, tolerance)?;
-    let request = extrusion_request(sketch, &analysis, feature.distance_m, tolerance)?;
+    let request = authored_extrusion_request(sketch, feature, tolerance)?;
     let descriptor = kernel.descriptor();
     descriptor.validate()?;
     if !descriptor.supports(KernelCapability::Extrusion) {
@@ -198,6 +182,36 @@ pub fn evaluate_extrude_on_plane(
         .into());
     }
     Ok(solid)
+}
+
+/// Reconstruct the exact neutral request from matching authored intent.
+pub(crate) fn authored_extrusion_request(
+    sketch: &Sketch,
+    feature: &ExtrudeFeature,
+    tolerance: SketchProfileTolerance,
+) -> Result<ExtrudeRequest, ExtrudeFeatureEvaluationError> {
+    if feature.operation != ExtrudeOperation::NewSolid {
+        return Err(ExtrudeFeatureEvaluationError::NotNewSolid);
+    }
+    if feature.source_sketch_id != sketch.id
+        || feature.source_reference_frame_id != sketch.reference_frame_id
+    {
+        return Err(ExtrudeFeatureEvaluationError::InvalidFeatureReferences);
+    }
+    let current_definition =
+        create_extrude_feature(sketch, feature.name.clone(), feature.distance_m, tolerance)?;
+    if current_definition.profile_entity_ids != feature.profile_entity_ids
+        || current_definition.profile_signature_sha256 != feature.profile_signature_sha256
+    {
+        return Err(ExtrudeFeatureEvaluationError::ProfileChanged);
+    }
+    let analysis = analyze_sketch_profiles(sketch, tolerance)?;
+    Ok(extrusion_request(
+        sketch,
+        &analysis,
+        feature.distance_m,
+        tolerance,
+    )?)
 }
 
 pub fn evaluate_extrude(
