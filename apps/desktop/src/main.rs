@@ -2878,6 +2878,25 @@ impl MechaLabApp {
         }
     }
 
+    #[cfg(feature = "truck-kernel")]
+    fn apply_through_hole_profile_edit(&mut self, revision:u64,sketch:Sketch,feature:mecha_domain::ExtrudeFeature) {
+        if self.busy || self.pending_reconciliation.is_some() || self.pending_feature_recompute.is_some(){
+            self.status="Document busy; inspect again before editing the profile.".into();
+            return;
+        }
+        let id=feature.id;
+        match self.session.execute_batch(vec![
+            DocumentCommand::UpdateSketch{sketch:Box::new(sketch)},
+            DocumentCommand::UpdateExtrudeFeature{feature:Box::new(feature)},
+        ],revision){
+            Ok(_)=>{
+                self.status="Analytic through-hole profile added; recomputing the extrusion.".into();
+                self.request_feature_recompute(id,true);
+            }
+            Err(error)=>self.status=format!("Could not add through-hole: {error}"),
+        }
+    }
+
     fn draw_sketch_workbench(&mut self, ctx: &egui::Context) {
         if !self.show_sketch_workbench {
             return;
@@ -5948,8 +5967,11 @@ impl eframe::App for MechaLabApp {
         self.draw_sketch_workbench(&ctx);
         self.draw_extrude_workbench(&ctx);
         #[cfg(feature = "truck-kernel")]
-        if let Some((revision, frame, sketch)) = self.native_topology.draw(&ctx, &self.session, document_locked) {
-            self.create_fixed_face_sketch(revision, frame, sketch);
+        if let Some(action) = self.native_topology.draw(&ctx, &self.session, document_locked || self.pending_feature_recompute.is_some()) {
+            match action {
+                native_topology_workbench::NativeTopologyAction::Sketch{revision,frame,sketch}=>self.create_fixed_face_sketch(revision,frame,sketch),
+                native_topology_workbench::NativeTopologyAction::ThroughHole{revision,sketch,feature}=>self.apply_through_hole_profile_edit(revision,sketch,feature),
+            }
         }
         self.draw_assembly_workbench(&ctx);
         self.draw_kinematics_workbench(&ctx);

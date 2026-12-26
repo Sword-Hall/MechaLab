@@ -1877,7 +1877,22 @@ pub fn validate_project(project: &ProjectDocument) -> Result<(), ProjectError> {
                 )));
             }
         }
-        if feature.profile_entity_ids.len() < 3
+        // Closed circles and full-turn arcs are single-edge wires; two
+        // analytic curved segments can also enclose a valid region. Keep
+        // rejecting one/two straight segments and open single arcs.
+        let short_profile_without_curve = feature.profile_entity_ids.len() < 3
+            && feature.state != ExtrudeFeatureState::Failed
+            && !sketch.entities.iter().any(|e| {
+                if !feature.profile_entity_ids.contains(&e.id) || e.construction { return false; }
+                match &e.geometry {
+                    SketchGeometry::Circle { .. } => true,
+                    SketchGeometry::Arc { sweep_angle_rad, .. } => feature.profile_entity_ids.len() == 2
+                        || (sweep_angle_rad.abs()-std::f64::consts::TAU).abs()<=1e-10,
+                    _ => false,
+                }
+            });
+        if feature.profile_entity_ids.is_empty()
+            || short_profile_without_curve
             || feature.profile_entity_ids.len() > MAX_SKETCH_RECORDS
             || !is_sha256(&feature.profile_signature_sha256)
             || !feature.distance_m.is_finite()

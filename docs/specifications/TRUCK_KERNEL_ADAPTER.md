@@ -265,3 +265,42 @@ and the sketch axes must stay aligned in source-local coordinates. The old
 native plate at the previous source pose must fail the current cap check.
 Save/reopen and undo/redo preserve the moved result; legacy v17 fixed-source
 behavior and refusal of non-rigid or coupled sources remain separate controls.
+
+### Direct analytic through-hole on an original extrusion
+
+The Native topology panel's **Add through-hole to source profile** command
+uses the unique positive terminal cap of a visible original New Solid
+extrusion. Enter X/Y in the original source sketch coordinates and diameter
+in millimetres. No simulated rigid body is required. The command explicitly
+edits the original sketch and its selected profile signature in one
+revision-bound undoable transaction, then uses normal native extrusion
+recompute. A new exact circular inner wire is swept through the whole
+solid; no polygonized circle or arbitrary curved Boolean is substituted.
+
+Preflight runs analytic profile classification on the proposed new circle,
+requires exactly one additional Hole loop and preserves all existing
+entities. Outside, crossing, tangent, overlapping and enclosing circles
+are rejected rather than cutting an unexpected region. Shared occurrences,
+shared source sketch consumers, downstream features/cap dependencies,
+non-rigid placement, stale references and non-terminal faces are refused.
+This is a profile edit, not an independent Hole history operation. The
+feature retains its original ID; existing publication preserves last-good
+geometry if a rebuild fails. Existing persistence now recognizes a closed
+single circular/full-turn-arc profile or two curved boundaries rather than
+requiring at least three sketch entities for every feature.
+
+The curved Boolean path is not qualified for blind holes: in local probes
+of a 60 × 35 × 6 mm plate and 4 mm circular cutter, both blind and through
+subtractions returned topology that failed the adapter's independent
+closed-manifold/geometric-consistency validation. This workflow therefore
+uses the supported exact extrusion-with-inner-wire operation, not relaxed
+validation. General circular blind pockets, arbitrary target holes and
+independent hole history remain future work.
+
+The direct-hole desktop regressions use a rectangular 60 × 35 mm plate and a
+single-circle 60 mm diameter extrusion with an off-center 4 mm hole. Both
+open rims retain native rational circular curves with measured 2 mm
+radius; the face picker misses the hole center and hits nearby material.
+Thickness 6→8 mm, same occurrence ID, undo/redo, saved B-rep reopening,
+duplicate hole, tangent/outside input, stale receipt and shared-profile
+refusals are exercised. No assembly body is added to either fixture.

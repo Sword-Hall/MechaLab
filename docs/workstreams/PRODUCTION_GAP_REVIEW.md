@@ -61,9 +61,10 @@ autocomplete classifier.
    require review rather than silent remapping.
    Worker verifies current native cap before atomic publication. Shared results
    and non-rigid or stale selections are refused.
-   Next add broader stable feature-dependency remapping where
-   provable, and demonstrate a revision-safe fillet/hole or other reliable
-   native solid operation on a closed sketch.
+   An isolated original extrusion now permits an analytic source-profile
+   through-hole from a verified end cap, preserving feature identity and
+   thickness following. General curved Boolean/independent hole features,
+   fillets and broader stable dependency remapping remain.
 3. **Assembly review and solve:** accurate body/joint constraint-state
    graphics, mate candidate preview, then general nonlinear position solve
    with tested fixed/hinge/slide and closed-chain examples.

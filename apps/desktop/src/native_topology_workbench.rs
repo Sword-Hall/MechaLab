@@ -348,6 +348,19 @@ fn topo_address(shell: u32, kind: TopologyKind, index: usize) -> Result<Topology
     })
 }
 
+pub(crate) enum NativeTopologyAction {
+    Sketch {
+        revision: u64,
+        frame: mecha_domain::ReferenceFrame,
+        sketch: mecha_domain::Sketch,
+    },
+    ThroughHole {
+        revision: u64,
+        sketch: mecha_domain::Sketch,
+        feature: mecha_domain::ExtrudeFeature,
+    },
+}
+
 #[derive(Default)]
 pub(crate) struct NativeTopologyWorkbench {
     open: bool,
@@ -361,6 +374,8 @@ pub(crate) struct NativeTopologyWorkbench {
     pick_notice: Option<String>,
     datum_inward: bool,
     datum_offset_mm: f64,
+    hole_center_mm: [f64; 2],
+    hole_diameter_mm: f64,
 }
 
 impl Key {
@@ -473,6 +488,8 @@ impl NativeTopologyWorkbench {
         self.pick_notice = None;
         self.datum_inward = false;
         self.datum_offset_mm = 0.0;
+        self.hole_center_mm = [10.0, 10.0];
+        self.hole_diameter_mm = 4.0;
         let mut candidates = occurrences(session.document(), key.asset);
         self.occurrence = selected_component
             .filter(|id| occurrences(session.document(), key.asset).any(|c| c.id == *id))
@@ -527,7 +544,7 @@ impl NativeTopologyWorkbench {
         ctx: &egui::Context,
         session: &DocumentSession,
         locked: bool,
-    ) -> Option<(u64, mecha_domain::ReferenceFrame, mecha_domain::Sketch)> {
+    ) -> Option<NativeTopologyAction> {
         self.poll(session, ctx);
         if !self.open {
             return None;
@@ -611,6 +628,22 @@ impl NativeTopologyWorkbench {
                     if let Some(c) = doc.components.iter().find(|c| c.id == occurrence) {
                         ui.label(format!("Target: {} ({})", c.name, c.id));
                     }
+                    ui.separator();
+                    ui.strong("Direct through-hole");
+                    ui.weak("Edits the original extrusion profile, not a separate Boolean cut. Center X/Y is in the original source sketch. Only an isolated, unique New Solid end cap is supported.");
+                    ui.horizontal(|ui| {
+                        ui.add(egui::DragValue::new(&mut self.hole_center_mm[0]).prefix("X ").suffix(" mm"));
+                        ui.add(egui::DragValue::new(&mut self.hole_center_mm[1]).prefix("Y ").suffix(" mm"));
+                    });
+                    ui.add(egui::DragValue::new(&mut self.hole_diameter_mm).prefix("Diameter ").suffix(" mm").range(0.2..=2000.0));
+                    if ui.add_enabled(!locked,egui::Button::new("Add through-hole to source profile")).clicked(){
+                        match ready.review.reference(doc,address).and_then(|reference|
+                            ready.review.through_hole_profile_edit(doc,&reference,occurrence,self.hole_center_mm.map(|v|v*0.001),self.hole_diameter_mm*0.001)) {
+                            Ok((sketch,feature))=>draft=Some(NativeTopologyAction::ThroughHole{revision:ready.key.revision,sketch,feature}),
+                            Err(e)=>self.error=Some(e.to_string()),
+                        }
+                    }
+                    ui.separator();
                     let proposal = ready.review.reference(doc, address).and_then(|reference|
                         ready.review.fixed_face_sketch(doc, &reference, occurrence, self.datum_inward, self.datum_offset_mm * 0.001));
                     if self.datum_inward && cfg!(feature="truck-boolean") {
@@ -618,13 +651,13 @@ impl NativeTopologyWorkbench {
                             ready.review.following_cap_sketch(doc,&r,occurrence,self.datum_offset_mm*0.001)) {
                             ui.weak("For a direct Pocket: keep the XY location and follow the positive extrusion end cap as thickness changes.");
                             if ui.add_enabled(!locked,egui::Button::new("Create sketch following end cap")).clicked() {
-                                draft = Some((ready.key.revision,frame,sketch));
+                                draft = Some(NativeTopologyAction::Sketch{revision:ready.key.revision,frame,sketch});
                             }
                             if let Ok((frame,sketch))=ready.review.reference(doc,address).and_then(|r|
                                 ready.review.following_moving_cap_sketch(doc,&r,occurrence,self.datum_offset_mm*0.001)) {
                                 ui.weak("Also follow rigid translation and rotation of this independent source frame.");
                                 if ui.add_enabled(!locked,egui::Button::new("Create sketch following movable source")).clicked() {
-                                    draft=Some((ready.key.revision,frame,sketch));
+                                    draft=Some(NativeTopologyAction::Sketch{revision:ready.key.revision,frame,sketch});
                                 }
                             }
 
@@ -635,7 +668,7 @@ impl NativeTopologyWorkbench {
                             let p = frame.transform.position_m.map(|v| v*1000.0);
                             ui.label(format!("Body-local origin: {:.3}, {:.3}, {:.3} mm", p[0], p[1], p[2]));
                             if ui.add_enabled(!locked, egui::Button::new("Create fixed datum and sketch")).clicked() {
-                                draft = Some((ready.key.revision, frame, sketch));
+                                draft = Some(NativeTopologyAction::Sketch{revision:ready.key.revision,frame,sketch});
                             }
                         }
                         Err(error) => { ui.weak(error.to_string()); }
@@ -988,6 +1021,350 @@ mod tests {
             pick_face_triangles(&overlap, pointer, projection).outcome,
             PickOutcome::Ambiguous
         );
+    }
+
+    #[test]
+    fn direct_profile_through_hole_is_analytic_and_follows_thickness() {
+        exercise_direct_hole(false);
+    }
+
+    #[test]
+    fn direct_profile_through_hole_on_single_circle_extrusion() {
+        exercise_direct_hole(true);
+    }
+
+    fn exercise_direct_hole(circular: bool) {
+        let mut app = MechaLabApp::default();
+        let ctx = egui::Context::default();
+        let mut sketch = Sketch::new("Plate outline", None);
+        if circular {
+            sketch
+                .entities
+                .push(SketchEntity::new(SketchGeometry::Circle {
+                    center_m: [0.03, 0.0175],
+                    radius_m: 0.03,
+                }));
+        } else {
+            let p = [[0., 0.], [0.06, 0.], [0.06, 0.035], [0., 0.035], [0., 0.]];
+            sketch.entities.extend(p.windows(2).map(|p| {
+                SketchEntity::new(SketchGeometry::LineSegment {
+                    start_m: p[0],
+                    end_m: p[1],
+                })
+            }));
+        }
+        let original_sketch = sketch.clone();
+        let feature = create_extrude_feature(&sketch, "Plate", 0.006, Default::default()).unwrap();
+        let id = feature.id;
+        app.session
+            .execute_batch(
+                vec![
+                    DocumentCommand::AddSketch {
+                        sketch: Box::new(sketch),
+                        index: None,
+                    },
+                    DocumentCommand::AddExtrudeFeature {
+                        feature: Box::new(feature),
+                        index: None,
+                    },
+                ],
+                app.session.revision(),
+            )
+            .unwrap();
+        let finish = |app: &mut MechaLabApp| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                app.poll_feature_recompute();
+                if app.session.document().extrude_features[0].state == ExtrudeFeatureState::UpToDate
+                {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline && app.pending_feature_recompute.is_some(),
+                    "{}",
+                    app.status
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        app.request_feature_recompute(id, true);
+        finish(&mut app);
+        let before = app.session.document().clone();
+        let asset_id = before.extrude_features[0].result_geometry_asset_id.unwrap();
+        let component = before
+            .components
+            .iter()
+            .find(|c| c.geometry_asset_id == Some(asset_id))
+            .unwrap()
+            .clone();
+        assert!(
+            before.bodies.is_empty(),
+            "solid-only edit must not introduce an assembly body"
+        );
+        let mut panel = NativeTopologyWorkbench::default();
+        panel
+            .request(
+                &app.session,
+                id,
+                &app.staged_asset_objects,
+                None,
+                Some(component.id),
+            )
+            .unwrap();
+        wait_for_review(&mut panel, &app.session, &ctx);
+        let ready = panel.ready.as_ref().unwrap();
+        let cap = ready.review.catalog().shells[0]
+            .faces
+            .iter()
+            .position(|f| {
+                f.planar_frame.is_some_and(|p| {
+                    p.normal_unit[2] > 0.999 && (p.origin_m[2] - 0.006).abs() < 1e-9
+                })
+            })
+            .unwrap();
+        let address = topo_address(0, TopologyKind::Face, cap).unwrap();
+        let reference = ready.review.reference(&before, address).unwrap();
+        let center = [0.020, 0.015];
+        let diameter = 0.004;
+        for bad in [
+            [-0.1, 0.],
+            [
+                if circular { 0.058 } else { 0.002 },
+                if circular { 0.0175 } else { 0.015 },
+            ],
+        ] {
+            assert!(
+                ready
+                    .review
+                    .through_hole_profile_edit(&before, &reference, component.id, bad, diameter)
+                    .is_err()
+            );
+        }
+        assert!(
+            ready
+                .review
+                .through_hole_profile_edit(&before, &reference, component.id, center, 0.)
+                .is_err()
+        );
+        let edge = ready
+            .review
+            .reference(&before, topo_address(0, TopologyKind::Edge, 0).unwrap())
+            .unwrap();
+        assert!(
+            ready
+                .review
+                .through_hole_profile_edit(&before, &edge, component.id, center, diameter)
+                .is_err()
+        );
+        let mut shared = before.clone();
+        let mut twin = component.clone();
+        twin.id = Uuid::new_v4();
+        twin.transform.position_m = [0.1, 0., 0.];
+        shared.components.push(twin);
+        assert!(
+            ready
+                .review
+                .through_hole_profile_edit(&shared, &reference, component.id, center, diameter)
+                .is_err()
+        );
+        let mut shared_source = before.clone();
+        let mut second = before.extrude_features[0].clone();
+        second.id = Uuid::new_v4();
+        shared_source.extrude_features.push(second);
+        assert!(
+            ready
+                .review
+                .through_hole_profile_edit(
+                    &shared_source,
+                    &reference,
+                    component.id,
+                    center,
+                    diameter
+                )
+                .is_err()
+        );
+        let (sketch, feature) = ready
+            .review
+            .through_hole_profile_edit(&before, &reference, component.id, center, diameter)
+            .unwrap();
+        assert_eq!(feature.id, id);
+        assert_eq!(sketch.id, original_sketch.id);
+        assert_eq!(
+            &sketch.entities[..original_sketch.entities.len()],
+            original_sketch.entities.as_slice()
+        );
+        assert_eq!(
+            sketch.entities.last().unwrap().geometry,
+            SketchGeometry::Circle {
+                center_m: center,
+                radius_m: 0.002
+            }
+        );
+        let revision = app.session.revision();
+        // Stale revision must not modify the authored sketch.
+        app.apply_through_hole_profile_edit(revision - 1, sketch.clone(), feature.clone());
+        assert_eq!(app.session.document(), &before);
+        app.apply_through_hole_profile_edit(revision, sketch, feature);
+        let dirty = app.session.document().clone();
+        assert_eq!(dirty.extrude_features[0].state, ExtrudeFeatureState::Stale);
+        assert_eq!(
+            dirty.extrude_features[0].result_geometry_asset_id,
+            Some(asset_id)
+        );
+        finish(&mut app);
+        let check = |app: &MechaLabApp, height: f64| {
+            let doc = app.session.document();
+            assert_eq!(doc.components.len(), 1);
+            assert_eq!(doc.components[0].id, component.id);
+            assert!(doc.bodies.is_empty());
+            let asset = doc
+                .generated_geometry_assets
+                .iter()
+                .find(|a| Some(a.id) == doc.extrude_features[0].result_geometry_asset_id)
+                .unwrap();
+            let object = app
+                .staged_asset_objects
+                .iter()
+                .find(|o| Some(&o.sha256) == asset.brep_sha256.as_ref())
+                .unwrap();
+            let review =
+                NativeTopologyReview::inspect(doc, id, object, &TruckKernel::new()).unwrap();
+            let shell = &review.catalog().shells[0];
+            assert_eq!(shell.faces.iter().filter(|f| f.wires.len() == 2).count(), 2);
+            for z in [0., height] {
+                assert!(shell.faces.iter().any(|f| {
+                    f.wires.len() == 2
+                        && f.planar_frame
+                            .is_some_and(|p| (p.origin_m[2] - z).abs() < 1e-8)
+                }));
+                let samples = shell
+                    .edges
+                    .iter()
+                    .filter_map(|e| e.display_samples_m.as_ref())
+                    .filter(|p| {
+                        p.iter().all(|v| {
+                            (v[2] - z).abs() < 1e-8
+                                && (((v[0] - center[0]).powi(2) + (v[1] - center[1]).powi(2))
+                                    .sqrt()
+                                    - 0.002)
+                                    .abs()
+                                    < 1e-9
+                        })
+                    })
+                    .count();
+                assert!(
+                    samples >= 2,
+                    "exact circular native rim must exist at both caps"
+                );
+            }
+            let geom = build_pick_geometry(review.catalog(), TopologyKind::Face).unwrap();
+            let projection = |p: [f64; 3]| {
+                Some((
+                    egui::pos2((p[0] * 10000.) as f32, (p[1] * 10000.) as f32),
+                    p[2],
+                ))
+            };
+            assert_eq!(
+                pick_face_triangles(&geom.triangles, egui::pos2(200., 150.), projection).outcome,
+                PickOutcome::Miss
+            );
+            assert!(matches!(
+                pick_face_triangles(&geom.triangles, egui::pos2(300., 200.), projection).outcome,
+                PickOutcome::Hit(_)
+            ));
+        };
+        check(&app, 0.006);
+        let result = app.session.document().clone();
+        assert!(
+            ready
+                .review
+                .through_hole_profile_edit(&result, &reference, component.id, center, diameter)
+                .is_err()
+        );
+        app.session.undo(app.session.revision()).unwrap();
+        assert_eq!(app.session.document(), &dirty);
+        app.session.undo(app.session.revision()).unwrap();
+        assert_eq!(app.session.document(), &before);
+        app.session.redo(app.session.revision()).unwrap();
+        app.session.redo(app.session.revision()).unwrap();
+        assert_eq!(app.session.document(), &result);
+        check(&app, 0.006);
+        let mut thicker = result.extrude_features[0].clone();
+        thicker.distance_m = 0.008;
+        app.session
+            .execute(
+                DocumentCommand::UpdateExtrudeFeature {
+                    feature: Box::new(thicker),
+                },
+                app.session.revision(),
+            )
+            .unwrap();
+        app.request_feature_recompute(id, true);
+        finish(&mut app);
+        check(&app, 0.008);
+        // A fresh review must refuse a second overlapping hole.
+        let mut panel = NativeTopologyWorkbench::default();
+        panel
+            .request(
+                &app.session,
+                id,
+                &app.staged_asset_objects,
+                None,
+                Some(component.id),
+            )
+            .unwrap();
+        wait_for_review(&mut panel, &app.session, &ctx);
+        let ready = panel.ready.as_ref().unwrap();
+        let cap = ready.review.catalog().shells[0]
+            .faces
+            .iter()
+            .position(|f| {
+                f.planar_frame.is_some_and(|p| {
+                    p.normal_unit[2] > 0.999 && (p.origin_m[2] - 0.008).abs() < 1e-9
+                })
+            })
+            .unwrap();
+        let reference = ready
+            .review
+            .reference(
+                app.session.document(),
+                topo_address(0, TopologyKind::Face, cap).unwrap(),
+            )
+            .unwrap();
+        assert!(
+            ready
+                .review
+                .through_hole_profile_edit(
+                    app.session.document(),
+                    &reference,
+                    component.id,
+                    center,
+                    diameter
+                )
+                .is_err()
+        );
+        let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("hole.json");
+        let objects = app
+            .staged_asset_objects
+            .iter()
+            .map(|o| (**o).clone())
+            .collect::<Vec<_>>();
+        mecha_project::save_project_with_assets(&path, app.session.document(), &objects).unwrap();
+        let reopened = mecha_project::load_project(&path).unwrap();
+        assert_eq!(reopened, *app.session.document());
+        let (_, brep) = mecha_project::load_project_generated_geometry_brep(
+            &path,
+            reopened.extrude_features[0]
+                .result_geometry_asset_id
+                .unwrap(),
+        )
+        .unwrap();
+        let review =
+            NativeTopologyReview::inspect(&reopened, id, &brep, &TruckKernel::new()).unwrap();
+        assert_eq!(review.catalog(), ready.review.catalog());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(feature = "truck-boolean")]

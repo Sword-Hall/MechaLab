@@ -68,6 +68,8 @@ pub enum NativeTopologyError {
         "Follow cap requires a unique positive New Solid end cap on a fixed source plane and outside offset at least 0.01 mm"
     )]
     UnsupportedCap,
+    #[error("Through-hole profile edit refused: {0}")]
+    HoleEdit(String),
     #[error(transparent)]
     Placement(#[from] crate::sketch_placement::SketchPlacementError),
     #[error(transparent)]
@@ -347,6 +349,134 @@ impl NativeTopologyReview {
         )?);
         sketch.name = "Sketch following movable extrusion source".into();
         Ok((frame, sketch))
+    }
+
+    /// Direct analytic through-hole edit of an isolated New Solid's source
+    /// profile. This deliberately does NOT use Truck's unreliable curved
+    /// Boolean intersection result, and does not change another occurrence.
+    /// The existing extrusion kernel sweeps the amended exact inner wire.
+    /// Center coordinates are in the original source sketch (SI metres).
+    pub fn through_hole_profile_edit(
+        &self,
+        document: &ProjectDocument,
+        reference: &NativeTopologyReference,
+        occurrence: Uuid,
+        center_m: [f64; 2],
+        diameter_m: f64,
+    ) -> Result<(mecha_domain::Sketch, mecha_domain::ExtrudeFeature), NativeTopologyError> {
+        use crate::{
+            ProfileLoopRole, SketchProfileTolerance, analyze_sketch_profiles,
+            create_extrude_feature,
+        };
+        use mecha_domain::{ExtrudeOperation, SketchEntity, SketchGeometry};
+        let refuse = |message: &str| NativeTopologyError::HoleEdit(message.to_owned());
+        self.resolve(document, reference)?;
+        let target = document
+            .extrude_features
+            .iter()
+            .find(|f| f.id == self.identity.feature_id)
+            .ok_or(NativeTopologyError::NoCurrentResult)?;
+        if target.operation != ExtrudeOperation::NewSolid {
+            return Err(refuse("select an original New Solid extrusion end cap"));
+        }
+        let mut copies = document
+            .components
+            .iter()
+            .filter(|c| c.geometry_asset_id == Some(self.identity.asset_id));
+        if copies.next().is_none_or(|c| c.id != occurrence) || copies.next().is_some() {
+            return Err(NativeTopologyError::AmbiguousOccurrence);
+        }
+        crate::sketch_placement::resolve_rigid_component_transform(document, occurrence)?;
+        if document.extrude_features.iter().any(|f| {
+            f.id != target.id
+                && (f.source_sketch_id == target.source_sketch_id
+                    || f.operation
+                        == (ExtrudeOperation::Pocket {
+                            target_feature_id: target.id,
+                        }))
+        }) || document.sketches.iter().any(|s| {
+            s.extrusion_cap_support
+                .as_ref()
+                .is_some_and(|a| a.feature_id == target.id)
+        }) || document
+            .generated_geometry_provenance
+            .iter()
+            .any(|p| p.upstream_geometry_asset_id == Some(self.identity.asset_id))
+        {
+            return Err(refuse(
+                "source profile or extrusion already has dependent features or cap sketches; do not change shared design intent",
+            ));
+        }
+        if center_m.iter().any(|v| !v.is_finite())
+            || !diameter_m.is_finite()
+            || !(0.0002..=2.0).contains(&diameter_m)
+        {
+            return Err(refuse(
+                "finite center and diameter between 0.2 and 2000 mm required",
+            ));
+        }
+        let source = document
+            .sketches
+            .iter()
+            .find(|s| {
+                s.id == target.source_sketch_id
+                    && s.reference_frame_id == target.source_reference_frame_id
+                    && s.extrusion_cap_support.is_none()
+            })
+            .ok_or_else(|| refuse("source sketch is missing or unsupported"))?;
+        let plane =
+            crate::sketch_placement::resolve_sketch_plane(document, source.reference_frame_id)?;
+        if crate::feature_recompute::unique_positive_end_cap(
+            &self.catalog,
+            plane,
+            target.distance_m,
+        ) != Some(reference.address)
+        {
+            return Err(refuse(
+                "pick the unique positive terminal cap, not a side or start face",
+            ));
+        }
+        let tolerance = SketchProfileTolerance::default();
+        let before =
+            create_extrude_feature(source, target.name.clone(), target.distance_m, tolerance)
+                .map_err(|e| refuse(&e.to_string()))?;
+        if before.profile_entity_ids != target.profile_entity_ids
+            || before.profile_signature_sha256 != target.profile_signature_sha256
+        {
+            return Err(refuse(
+                "source profile identity changed; recompute before adding a hole",
+            ));
+        }
+        let prior =
+            analyze_sketch_profiles(source, tolerance).map_err(|e| refuse(&e.to_string()))?;
+        let mut sketch = source.clone();
+        let circle = SketchEntity::new(SketchGeometry::Circle {
+            center_m,
+            radius_m: diameter_m * 0.5,
+        });
+        let circle_id = circle.id;
+        sketch.entities.push(circle);
+        let analysis =
+            analyze_sketch_profiles(&sketch, tolerance).map_err(|e| refuse(&e.to_string()))?;
+        if !analysis.has_valid_region_topology()
+            || analysis.hole_count() != prior.hole_count() + 1
+            || !analysis.loops.iter().any(|l| {
+                l.role == ProfileLoopRole::Hole
+                    && l.edges.len() == 1
+                    && l.edges[0].entity_id == circle_id
+            })
+        {
+            return Err(refuse(
+                "circle must lie strictly inside material without touching, crossing or enclosing an existing boundary",
+            ));
+        }
+        let next =
+            create_extrude_feature(&sketch, target.name.clone(), target.distance_m, tolerance)
+                .map_err(|e| refuse(&e.to_string()))?;
+        let mut feature = target.clone();
+        feature.profile_entity_ids = next.profile_entity_ids;
+        feature.profile_signature_sha256 = next.profile_signature_sha256;
+        Ok((sketch, feature))
     }
 
     pub fn resolve(

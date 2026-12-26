@@ -118,3 +118,48 @@ fn rejects_pocket_operation_smuggled_into_schema_v12() {
             if message.contains("unsupported feature operation")
     ));
 }
+
+#[test]
+fn permits_closed_single_and_two_curve_extrusion_profiles() {
+    let mut project = ProjectDocument::new("Analytic circles");
+    let mut sketch = Sketch::new("Circle", None);
+    let outer = SketchEntity::new(SketchGeometry::Circle {
+        center_m: [0., 0.],
+        radius_m: 0.03,
+    });
+    let outer_id = outer.id;
+    sketch.entities.push(outer);
+    project.sketches.push(sketch.clone());
+    project
+        .extrude_features
+        .push(feature(&sketch, &[outer_id], "Cylinder"));
+    validate_project(&project).unwrap();
+    let hole = SketchEntity::new(SketchGeometry::Circle {
+        center_m: [0., 0.],
+        radius_m: 0.004,
+    });
+    let hole_id = hole.id;
+    project.sketches[0].entities.push(hole);
+    project.extrude_features[0].profile_entity_ids.push(hole_id);
+    validate_project(&project).unwrap();
+    project.extrude_features[0].profile_entity_ids = vec![outer_id];
+    project.sketches[0].entities[0].geometry = SketchGeometry::Arc {
+        center_m: [0., 0.],
+        radius_m: 0.03,
+        start_angle_rad: 0.,
+        sweep_angle_rad: 1.0,
+    };
+    assert!(validate_project(&project).is_err());
+    project.sketches[0].entities[0].geometry = SketchGeometry::Arc {
+        center_m: [0., 0.],
+        radius_m: 0.03,
+        start_angle_rad: 0.,
+        sweep_angle_rad: std::f64::consts::TAU,
+    };
+    validate_project(&project).unwrap();
+    project.sketches[0].entities[0].geometry = SketchGeometry::LineSegment {
+        start_m: [0., 0.],
+        end_m: [0.03, 0.],
+    };
+    assert!(validate_project(&project).is_err());
+}
