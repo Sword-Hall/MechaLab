@@ -196,3 +196,46 @@ incompatible island withholding, nonstraight closed four-bar (nominal
 spatial count -2, rank 17 of 20 rows, actual local mobility 1), straight
 toggle (rank 16, two instantaneous DOF), and candidate ranking with
 duplicate exclusion and unchanged source document.
+
+## Bounded finite assembly positioning
+
+The Assembly Workbench's **Finite position preview** is a separate
+position-only operation, not a replacement for the local rank review.
+Select an unlimited revolute or prismatic joint from grounded A to moving B,
+enter a relative angle in degrees or offset in millimetres along frame A's
+positive Z axis, and explicitly preview. The solver holds ground fixed, sets
+the driven frame's relative pose, and solves the remaining passive body
+poses with normalized spatial residuals and damped least squares. It uses
+central-difference world-twist Jacobians, a decreasing-residual line search,
+small drive increments, and a bound on each passive pose change to avoid
+accepting a remote solution. A final independent mating-frame validation
+checks all joints in the selected island (0.0001 mm and 0.000001 rad).
+A converged result lists each moving component's proposed pose for review.
+Apply recomputes the revision-bound preview and commits all transforms as
+one undoable batch. Failure, stale data, or altered previews do not edit the
+project.
+
+The first slice requires an initially compatible, nonfloating one-local-DOF
+island with one ground, distinct rigid root body components, no descendants
+on moving roots, and unlimited fixed, hinge and slider joints only. Limits,
+other joint kinds, nested assemblies, collisions, external loads, finite
+velocity through a singularity, and branch enumeration are not solved.
+Budgets: 8 bodies and 16 joints per island, 120 increments (at most 1 degree
+or 2% of characteristic length each), 480 nonlinear iterations total.
+Nonconvergence is a refusal, not a proof of impossibility. The independent
+planar analytic solver is used only as a test oracle, not in this solver.
+
+Four-bar verification: 60 mm ground, 25 mm crank, 20 mm coupler, 20 mm rocker;
+starting at 15 degrees. Both initial branches, in the XY plane and under a
+common tilted/translated rigid placement, are compared against the analytic
+circle intersection at each requested endpoint:
+
+| Crank angle | Analytic closed positions | Finite solver result |
+|---|---:|---|
+| arccos(0.875) - 1° (27.955°) | 2 | each starting branch retained; rocker pin error < 0.0001 mm |
+| arccos(0.875) (28.955°) | 1 tangent | both starts converge within 0.002 mm of oracle; no finite-velocity claim |
+| arccos(0.875) + 1° (29.955°) | 0 | refusal; original document unchanged |
+
+A tilted slider with a fixed follower also matches the prescribed 4 mm
+world-axis translation, while a joint limit is refused. Tests cover
+tampering, stale preview, fixed ground and atomic undo/redo.

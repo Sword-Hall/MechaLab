@@ -77,9 +77,12 @@ autocomplete classifier.
 3. **Assembly review and solve:** local spatial Jacobian rank and per-body
    constraint states now distinguish floating, redundant, violated and
    mobile/locked islands; authored-frame mate suggestions fill the joint
-   form without modifying geometry. Remaining gaps: persistent viewport
-   state overlay, CAD face/axis-derived mates and general nonlinear
-   position solve with fixed/hinge/slide and closed-chain examples.
+   form without modifying geometry. Bounded finite position preview now
+   follows an initially compatible grounded one-DOF island of unlimited
+   fixed/hinge/slider joints, with independent analytic four-bar closure
+   verification, revision-bound apply and atomic undo. Remaining gaps:
+   persistent viewport state overlay, CAD face/axis-derived mates, broader
+   nonlinear positioning, joint limits, nested assemblies, and contact.
 4. **Physical fit + motion release gate:** one non-user-owned synthetic
    board/enclosure and articulated robot fixture exercises import, sketch
    edit, recompute, assembly, verified geometry, simulation, sensor

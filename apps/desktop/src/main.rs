@@ -4404,6 +4404,7 @@ impl MechaLabApp {
         let mut create_joint = None;
         let mut delete_joint = None;
         let mut preview_correction_request = None;
+        let mut apply_position_request = None;
         let mut dismiss_correction_preview = false;
         let mut request_correction_apply_confirmation = false;
 
@@ -4411,6 +4412,7 @@ impl MechaLabApp {
             .open(&mut self.show_assembly_workbench)
             .default_width(640.0)
             .default_height(720.0)
+            .vscroll(true)
             .show(ctx, |ui| {
                 ui.heading("Rigid bodies");
                 let unassigned: Vec<_> = components.iter()
@@ -4751,6 +4753,66 @@ impl MechaLabApp {
                         Err(e)=>{ui.colored_label(Color32::LIGHT_RED,e);}
                     }
                 }else{ui.weak("Run analysis for this revision and tolerance. Old results are not reused after an edit.");}
+                ui.separator();
+                ui.heading("Finite position preview");
+                ui.weak("Drive a grounded hinge or slider by a relative offset. The solver follows a single-DOF island, not collisions, joint limits, or dynamics. All proposed transforms are reviewed before Apply.");
+                {
+                    use mecha_application::assembly_position::{AssemblyPositionPreview, preview_assembly_position};
+                    let input_key = egui::Id::unique(("finite-position-input", self.session.session_id()));
+                    let candidates: Vec<_> = joints.iter().filter(|j|
+                        matches!(j.kind, JointType::Revolute | JointType::Prismatic)
+                        && j.limits.is_none()
+                        && bodies.iter().any(|b| b.id == j.body_a_id && b.grounded)
+                        && bodies.iter().any(|b| b.id == j.body_b_id && !b.grounded)
+                    ).collect();
+                    let (mut selected, mut offset): (Option<Uuid>, f64) = ui.data_mut(|d| d.get_temp(input_key)).unwrap_or((None, 5.0));
+                    if !candidates.iter().any(|j| Some(j.id) == selected) {
+                        selected = candidates.first().map(|j| j.id);
+                    }
+                    if candidates.is_empty() {
+                        ui.weak("No unlimited hinge/slider with grounded endpoint A.");
+                    } else {
+                        egui::ComboBox::from_id_salt("position-drive").selected_text(
+                            candidates.iter().find(|j| Some(j.id)==selected).map(|j|j.name.as_str()).unwrap_or("Select drive")
+                        ).show_ui(ui, |ui| {
+                            for j in &candidates {
+                                ui.selectable_value(&mut selected, Some(j.id), format!("{} ({:?})",j.name,j.kind));
+                            }
+                        });
+                        if let Some(joint) = candidates.iter().find(|j| Some(j.id)==selected) {
+                            let rotary = joint.kind==JointType::Revolute;
+                            ui.horizontal(|ui| {
+                                ui.label("Relative motion along frame A +Z");
+                                ui.add(egui::DragValue::new(&mut offset).speed(0.1).suffix(if rotary {"°"}else{" mm"}));
+                            });
+                            let delta=if rotary {offset.to_radians()}else{offset*0.001};
+                            let key=egui::Id::unique(("finite-position-preview",self.session.session_id(),current_revision,joint.id,delta.to_bits()));
+                            type Preview=Result<AssemblyPositionPreview,String>;
+                            let mut preview: Option<Preview>=ui.data_mut(|d|d.get_temp(key));
+                            if ui.add_enabled(!self.busy,egui::Button::new("Preview finite position")).clicked() {
+                                preview=Some(preview_assembly_position(&document,current_revision,joint.id,delta).map_err(|e|e.to_string()));
+                                ui.data_mut(|d|d.insert_temp(key,preview.clone().unwrap()));
+                            }
+                            if let Some(result)=preview {
+                                match result{
+                                    Ok(p)=>{
+                                        ui.colored_label(Color32::LIGHT_GREEN,format!("Closure converged in {} drive increments; {} body transforms",p.steps,p.changes.len()));
+                                        for c in &p.changes{
+                                            let name=components.iter().find(|x|x.id==c.component_id).map(|x|x.name.as_str()).unwrap_or("Unknown component");
+                                            let distance=c.original.position_m.iter().zip(c.proposed.position_m).map(|(a,b)|(a-b).powi(2)).sum::<f64>().sqrt()*1000.0;
+                                            ui.small(format!("{name}: Δ {distance:.4} mm · origin ({:.4}, {:.4}, {:.4}) mm",c.proposed.position_m[0]*1000.0,c.proposed.position_m[1]*1000.0,c.proposed.position_m[2]*1000.0));
+                                            ui.small(format!("Rotation (xyzw): [{:.4}, {:.4}, {:.4}, {:.4}]",c.proposed.rotation_xyzw[0],c.proposed.rotation_xyzw[1],c.proposed.rotation_xyzw[2],c.proposed.rotation_xyzw[3]));
+                                        }
+                                        ui.weak("Geometry-only closure, not proof of collision-free or finite-velocity motion.");
+                                        if ui.add_enabled(!self.busy,egui::Button::new("Apply reviewed position (one undo)")).clicked(){apply_position_request=Some(p);}
+                                    }
+                                    Err(e)=>{ui.colored_label(Color32::LIGHT_RED,e);}
+                                }
+                            }
+                        }
+                    }
+                    ui.data_mut(|d|d.insert_temp(input_key,(selected,offset)));
+                }
                 ui.separator();
                 ui.heading("Mating-frame compatibility");
                 ui.horizontal(|ui| {
@@ -5174,6 +5236,13 @@ impl MechaLabApp {
             } else if !dialog_open {
                 self.confirm_mating_correction_apply = false;
                 self.mating_correction_apply_acknowledged = false;
+            }
+        }
+
+        if let Some(proposal) = apply_position_request {
+            match mecha_application::assembly_position::apply_assembly_position(&mut self.session,&proposal) {
+                Ok(receipt)=>self.status=format!("Applied reviewed assembly position in revision {}. Undo is available.",receipt.revision),
+                Err(error)=>self.status=format!("Position was not applied: {error}"),
             }
         }
 
