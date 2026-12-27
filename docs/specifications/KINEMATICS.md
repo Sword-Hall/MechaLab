@@ -302,3 +302,32 @@ the solver explicitly refuses this starting orientation rather than
 silently realigning it. A cylindrical mate permits axial spin and keeps its
 existing geometric rule. A positive orientation check is not a guarantee
 of finite positioning, collision clearance or hardware motion.
+
+## Native circular rim datums
+
+In Native Topology choose **Edge**, pick the desired native rim (not a
+whole cylindrical face), and select its exact body occurrence. Supported
+Truck rational quadratic curves are certified by proposing a circle
+from three native evaluations, then checking all homogeneous quadratic
+Bezier spans. The plane residual and degree-four Bernstein coefficients
+of the centered circle identity are bounded relative to the minimum
+positive homogeneous weight. This is numerical analytic certification,
+not display-mesh sampling. Unsupported, degenerate, noncircular or
+endpoint-inconsistent curves withhold the optional datum; the rest of
+the catalog remains available. The current bounds are degree 2,
+clamped, at most 32 control points and spans, radius 1 micrometre to
+1000 m, relative equation coefficient tolerance 1e-10 and topological
+endpoint tolerance 1e-8 m.
+
+An edge retains the actual rim center, radius, station and canonical
+axis line. Split arcs of a rim independently produce the same center
+and axis; mouth and floor of a blind hole stay separate. Axis direction
+uses the dominant component sign (near ties choose the first axis).
+The perpendicular basis is a canonical local-coordinate choice, not
+a mechanically keyed direction. **Circular rim axis datum** previews
+the radius, center, signed axial anchor offset, optional normal reversal
+and twist, and world origin and +X/+Z. Review these before creating a
+fixed frame; no body, joint, geometry or placement is silently changed.
+A stale receipt cannot apply. A cylindrical mate can allow axial travel;
+a revolute mate needs coincident anchors. Radius does not establish
+clearance, cylinder surface validity, or shaft/bore interference.

@@ -389,6 +389,9 @@ pub(crate) struct NativeTopologyWorkbench {
     mate_offset_mm: [f64; 3],
     mate_inward: bool,
     mate_twist_deg: f64,
+    rim_axial_mm: f64,
+    rim_reverse: bool,
+    rim_twist_deg: f64,
     hole_center_mm: [f64; 2],
     hole_diameter_mm: f64,
     blind_depth_mm: f64,
@@ -509,6 +512,9 @@ impl NativeTopologyWorkbench {
         self.mate_offset_mm = [0.; 3];
         self.mate_inward = false;
         self.mate_twist_deg = 0.;
+        self.rim_axial_mm=0.;
+        self.rim_reverse=false;
+        self.rim_twist_deg=0.;
         self.hole_center_mm = [10.0, 10.0];
         self.hole_diameter_mm = 4.0;
         self.blind_depth_mm = 2.0;
@@ -681,6 +687,34 @@ impl NativeTopologyWorkbench {
                     ui.selectable_value(&mut self.occurrence, None, "No highlight");
                     for c in candidates { ui.selectable_value(&mut self.occurrence, Some(c.id), c.name.as_str()); }
                 });
+            }
+            if address.kind == TopologyKind::Edge {
+                ui.separator();
+                ui.strong("Circular rim axis datum");
+                if let Some(TopologyElement::Edge(edge))=ready.review.catalog().resolve(address) {
+                    if let Some(rim)=edge.circular_rim {
+                        let p=rim.frame.origin_m.map(|v|v*1000.);
+                        ui.label(format!("Certified rim radius {:.3} mm · local center [{:.3}, {:.3}, {:.3}] mm",rim.radius_m*1000.,p[0],p[1],p[2]));
+                        ui.weak("Fixed axis at this picked rim station. Not a cylinder or physical-fit check. Offset along canonical axis before reversal.");
+                        ui.add(egui::DragValue::new(&mut self.rim_axial_mm).prefix("Axial anchor ").suffix(" mm").range(-1000.0..=1000.0).speed(0.1));
+                        ui.checkbox(&mut self.rim_reverse,"Reverse +Z");
+                        ui.add(egui::DragValue::new(&mut self.rim_twist_deg).prefix("Twist ").suffix("°").range(-360.0..=360.0));
+                        if let Some(occurrence)=self.occurrence {
+                            match ready.review.reference(doc,address).and_then(|r|ready.review.preview_rim_mate(session,&r,occurrence,self.rim_axial_mm*0.001,self.rim_reverse,self.rim_twist_deg.to_radians())){
+                                Ok(preview)=>{
+                                    let world=preview.world();let p=world.translation_m.map(|v|v*1000.);
+                                    let x=world.transform_vector([1.,0.,0.]);let z=world.transform_vector([0.,0.,1.]);
+                                    ui.label(format!("World anchor [{:.3}, {:.3}, {:.3}] mm",p[0],p[1],p[2]));
+                                    ui.label(format!("World +X [{:.4}, {:.4}, {:.4}] · +Z [{:.4}, {:.4}, {:.4}]",x[0],x[1],x[2],z[0],z[1],z[2]));
+                                    if ui.add_enabled(!locked,egui::Button::new("Create reviewed rim mating datum")).clicked(){
+                                        draft=Some(NativeTopologyAction::MateDatum(preview));
+                                    }
+                                }
+                                Err(e)=>{ui.weak(e.to_string());}
+                            }
+                        } else {ui.weak("Choose the exact occurrence first.");}
+                    } else {ui.weak("This edge is not a certified circular rim.");}
+                }
             }
             if address.kind == TopologyKind::Face {
                 ui.separator();
@@ -1883,6 +1917,51 @@ mod tests {
                 other => panic!("expected planar hit: {other:?}"),
             };
             for ((center, diameter), depth) in holes.iter().zip(depths) {
+                let mut stations=Vec::new();
+                let occurrence=doc.components.iter().find(|c|c.geometry_asset_id==Some(asset.id)).unwrap().id;
+                // A Pocket result is a new occurrence, not the upstream body's
+                // occurrence. Explicitly add a body on an isolated test copy.
+                let mut test_doc=doc.clone();
+                if !test_doc.bodies.iter().any(|b|b.component_id==occurrence) {
+                    let no_body=DocumentSession::new_unsaved(test_doc.clone()).unwrap();
+                    let edge=shell.edges.iter().position(|e|e.circular_rim.is_some()).unwrap();
+                    let r=review.reference(doc,topo_address(0,TopologyKind::Edge,edge).unwrap()).unwrap();
+                    assert!(matches!(review.preview_rim_mate(&no_body,&r,occurrence,0.,false,0.),Err(mecha_application::native_topology::NativeTopologyError::MissingBody)));
+                    test_doc.bodies.push(mecha_domain::AssemblyBody::new("Pocket result",occurrence,false));
+                }
+                let c=test_doc.components.iter_mut().find(|c|c.id==occurrence).unwrap();
+                assert!(c.parent_component_id.is_none());
+                c.transform=mecha_domain::Transform{position_m:[0.11,-0.03,0.02],rotation_xyzw:[0.,0.,std::f64::consts::FRAC_1_SQRT_2,std::f64::consts::FRAC_1_SQRT_2],scale:[1.;3]};
+                let mut session=DocumentSession::new_unsaved(test_doc).unwrap();
+                for level in [z,z-depth] {
+                    let ids=shell.edges.iter().enumerate().filter_map(|(i,e)|e.circular_rim.map(|r|(i,r)))
+                        .filter(|(_,r)|(r.radius_m-diameter*0.5).abs()<1e-9 && (r.frame.origin_m[0]-center[0]).abs()<1e-9 && (r.frame.origin_m[1]-center[1]).abs()<1e-9 && (r.frame.origin_m[2]-level).abs()<1e-9)
+                        .map(|(i,_)|i).collect::<Vec<_>>();
+                    assert_eq!(ids.len(),2);
+                    let previews=ids.iter().map(|&i|{
+                        let reference=review.reference(doc,topo_address(0,TopologyKind::Edge,i).unwrap()).unwrap();
+                        review.preview_rim_mate(&session,&reference,occurrence,0.,false,0.).unwrap()
+                    }).collect::<Vec<_>>();
+                    for p in &previews {
+                        let actual=p.world().translation_m;
+                        let expected=[0.11-center[1],-0.03+center[0],0.02+level];
+                        for i in 0..3 {assert!((actual[i]-expected[i]).abs()<1e-9);}
+                        assert_eq!(p.occurrence(),occurrence);
+                    }
+                    let reference=review.reference(doc,topo_address(0,TopologyKind::Edge,ids[0]).unwrap()).unwrap();
+                    let anchor=review.preview_rim_mate(&session,&reference,occurrence,z-level,true,0.).unwrap();
+                    assert!((anchor.world().translation_m[2]-(0.02+z)).abs()<1e-9);
+                    assert!((anchor.world().transform_vector([0.,0.,1.])[2]+1.).abs()<1e-9);
+                    stations.push(previews[0].clone());
+                }
+                let before=session.document().clone();
+                let frame=stations[0].frame().clone();
+                stations[0].clone().apply(&mut session).unwrap();
+                assert!(stations[1].clone().apply(&mut session).is_err());
+                let mut expected=before.clone();expected.reference_frames.push(frame);
+                assert_eq!(session.document(),&expected);
+                session.undo(session.revision()).unwrap();
+                assert_eq!(session.document(),&before);
                 assert!(
                     (pick(egui::pos2(
                         (center[0] * 10000.) as f32,

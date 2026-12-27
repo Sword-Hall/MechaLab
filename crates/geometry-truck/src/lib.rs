@@ -55,6 +55,123 @@ fn resolve_intersections(solid: &TruckSolid) -> Result<(), KernelError> {
     Ok(())
 }
 
+/// Certify a bounded rational quadratic circle, not a fit of display samples.
+/// The three evaluations only propose a circle; every homogeneous Bezier
+/// coefficient of the plane and circle equations must then vanish.
+fn certified_circular_rim(
+    curve: &truck_modeling::Curve,
+) -> Option<mecha_geometry::topology::CircularRim> {
+    use truck_modeling::{Curve, InnerSpace, ParametricCurve, Vector3};
+    let Curve::NurbsCurve(curve) = curve else {
+        return None;
+    };
+    if curve.control_points().len() > 32
+        || curve.control_points().len() < 3
+        || curve.degree() != 2
+        || !curve.is_clamped()
+    {
+        return None;
+    }
+    let (a, b) = curve.try_range_tuple()?;
+    if !a.is_finite() || !b.is_finite() || a >= b {
+        return None;
+    }
+    let p = curve.subs(a);
+    let q = curve.subs((a + b) * 0.5);
+    let r = curve.subs(b);
+    let u = q - p;
+    let v = r - p;
+    let cross = u.cross(v);
+    let norm = cross.magnitude2();
+    if !norm.is_finite() || norm <= 1e-16 * u.magnitude2() * v.magnitude2() || norm == 0. {
+        return None;
+    }
+    let center =
+        p + (v.cross(cross) * u.magnitude2() + cross.cross(u) * v.magnitude2()) / (2. * norm);
+    let radius = (p - center).magnitude();
+    if !radius.is_finite() || !(1e-6..=1000.).contains(&radius) {
+        return None;
+    }
+    let mut z = cross.normalize();
+    // Canonical axis sign and basis independent of which split rim arc was picked.
+    let components = [z.x, z.y, z.z];
+    let dominant = components.iter().map(|x| x.abs()).fold(0., f64::max);
+    let sign_axis = components
+        .into_iter()
+        .find(|x| x.abs() >= dominant - 1e-10)?;
+    if sign_axis < 0. {
+        z = -z;
+    }
+    let seed = if z.z.abs() < 0.9 - 1e-10 {
+        Vector3::unit_z()
+    } else {
+        Vector3::unit_x()
+    };
+    let x = (seed - z * seed.dot(z)).normalize();
+    let y = z.cross(x);
+    let spans =
+        std::panic::catch_unwind(|| curve.non_rationalized().bezier_decomposition()).ok()?;
+    if spans.is_empty() || spans.len() > 32 {
+        return None;
+    }
+    for span in spans {
+        let cp = span.control_points();
+        if cp.len() != 3 || span.degree() != 2 {
+            return None;
+        }
+        let max_w = cp.iter().map(|h| h.w.abs()).fold(0., f64::max);
+        if !max_w.is_finite() || max_w <= 0. {
+            return None;
+        }
+        let w: [f64; 3] = std::array::from_fn(|i| cp[i].w / max_w);
+        if w.iter().any(|v| !v.is_finite() || *v < 1e-4) {
+            return None;
+        }
+        let min_w = w.into_iter().fold(1., f64::min);
+        let h: [Vector3; 3] = std::array::from_fn(|i| {
+            (Vector3::new(cp[i].x, cp[i].y, cp[i].z) / max_w
+                - Vector3::new(center.x, center.y, center.z) * w[i])
+                / radius
+        });
+        if h.iter().any(|v| {
+            !v.x.is_finite()
+                || !v.y.is_finite()
+                || !v.z.is_finite()
+                || v.dot(z).abs() > 1e-10 * min_w
+        }) {
+            return None;
+        }
+        // Bernstein coefficients of |H|²-W² (degree 4).
+        // Pair weights C(2,i)C(2,j)/C(4,i+j). Bound absolute error
+        // by min(W)^2, which is positive over the entire parameter span.
+        let bin2 = [1., 2., 1.];
+        let bin4 = [1., 4., 6., 4., 1.];
+        let mut residual = [0.; 5];
+        for i in 0..3 {
+            for j in 0..3 {
+                residual[i + j] += bin2[i] * bin2[j] / bin4[i + j] * (h[i].dot(h[j]) - w[i] * w[j]);
+            }
+        }
+        if residual
+            .iter()
+            .any(|v| !v.is_finite() || v.abs() > 1e-10 * min_w * min_w)
+        {
+            return None;
+        }
+    }
+    let frame = PlaneFrame3 {
+        origin_m: [center.x, center.y, center.z],
+        x_axis_unit: [x.x, x.y, x.z],
+        y_axis_unit: [y.x, y.y, y.z],
+        normal_unit: [z.x, z.y, z.z],
+    };
+    frame.validate().ok()?;
+    Some(mecha_geometry::topology::CircularRim {
+        frame,
+        radius_m: radius,
+    })
+}
+
 /// Geometry kernel adapter backed by the existing upstream Truck crates.
 ///
 /// The adapter is worker-confined because native Truck topology is deliberately
@@ -544,6 +661,8 @@ impl GeometryKernel for TruckKernel {
                     Ok(TopologyEdge {
                         vertices: [index(edge.vertices.0)?, index(edge.vertices.1)?],
                         curve: kind,
+                        circular_rim: certified_circular_rim(&edge.curve)
+                            .filter(|rim| rim.contains_vertex(start) && rim.contains_vertex(end)),
                         display_samples_m,
                     })
                 })
@@ -1123,6 +1242,16 @@ mod tests {
         };
         let solid = kernel.create_extrusion(&request).unwrap();
         assert!(kernel.validate_shape(&solid).unwrap().is_valid);
+        let catalog = kernel.inspect_topology(&solid).unwrap();
+        let rims = catalog.shells[0]
+            .edges
+            .iter()
+            .filter_map(|e| e.circular_rim)
+            .collect::<Vec<_>>();
+        assert_eq!(rims.len(), 4);
+        assert!(rims.iter().all(|r| (r.radius_m - 0.25).abs() < 1e-9
+            && r.frame.origin_m[0].abs() < 1e-9
+            && r.frame.origin_m[1].abs() < 1e-9));
         assert!(
             !kernel
                 .tessellate(&solid, tessellation_options())
@@ -1173,6 +1302,17 @@ mod tests {
                 .iter()
                 .any(|e| e.curve == mecha_geometry::topology::CurveKind::Spline)
         );
+        let rims = a.shells[0]
+            .edges
+            .iter()
+            .filter_map(|e| e.circular_rim)
+            .collect::<Vec<_>>();
+        assert_eq!(rims.len(), 4);
+        for rim in rims {
+            assert!((rim.radius_m - 0.15).abs() < 1e-9);
+            assert!((rim.frame.origin_m[0] - 0.5).abs() < 1e-9);
+            assert!((rim.frame.origin_m[1] - 0.5).abs() < 1e-9);
+        }
         let curved = a.shells[0]
             .edges
             .iter()
@@ -1181,6 +1321,22 @@ mod tests {
         assert_eq!(curved.len(), 33);
         let midpoint = curved[16];
         assert!((0..3).any(|i| (midpoint[i] - (curved[0][i] + curved[32][i]) * 0.5).abs() > 0.001));
+    }
+
+    #[test]
+    fn noncircular_quadratic_matching_three_circle_points_is_refused() {
+        use truck_modeling::{BSplineCurve, Curve, KnotVec, NurbsCurve, Vector4};
+        let r = 0.005;
+        let c = (2_f64.sqrt() - 0.5) * r;
+        let false_arc = Curve::NurbsCurve(NurbsCurve::new(BSplineCurve::new(
+            KnotVec::bezier_knot(2),
+            vec![
+                Vector4::new(r, 0., 0., 1.),
+                Vector4::new(c, c, 0., 1.),
+                Vector4::new(0., r, 0., 1.),
+            ],
+        )));
+        assert!(certified_circular_rim(&false_arc).is_none());
     }
 
     #[test]
@@ -1233,6 +1389,21 @@ mod tests {
                     })
             }));
             for z in [0.006, 0.004] {
+                let expected = plane.map_point(hole.center_m);
+                let expected =
+                    std::array::from_fn::<_, 3, _>(|i| expected[i] + z * plane.normal_unit[i]);
+                let rims = shell
+                    .edges
+                    .iter()
+                    .filter_map(|e| e.circular_rim)
+                    .filter(|rim| near3(rim.frame.origin_m, expected))
+                    .collect::<Vec<_>>();
+                assert_eq!(rims.len(), 2, "split rim at {z}");
+                for rim in &rims {
+                    assert!((rim.radius_m - hole.radius_m).abs() < 1e-10);
+                    assert!(near3(rim.frame.normal_unit, plane.normal_unit));
+                    assert!(near3(rim.frame.x_axis_unit, rims[0].frame.x_axis_unit));
+                }
                 assert!(
                     shell
                         .edges
@@ -1360,6 +1531,21 @@ mod tests {
                     })
             }));
             for z in [0.006, 0.004] {
+                let expected = plane.map_point(hole.center_m);
+                let expected =
+                    std::array::from_fn::<_, 3, _>(|i| expected[i] + z * plane.normal_unit[i]);
+                let rims = shell
+                    .edges
+                    .iter()
+                    .filter_map(|e| e.circular_rim)
+                    .filter(|rim| near3(rim.frame.origin_m, expected))
+                    .collect::<Vec<_>>();
+                assert_eq!(rims.len(), 2, "split rim at {z}");
+                for rim in &rims {
+                    assert!((rim.radius_m - hole.radius_m).abs() < 1e-10);
+                    assert!(near3(rim.frame.normal_unit, plane.normal_unit));
+                    assert!(near3(rim.frame.x_axis_unit, rims[0].frame.x_axis_unit));
+                }
                 assert!(
                     shell
                         .edges
@@ -1430,7 +1616,7 @@ mod tests {
         };
         let second = ConvexPrismBlindCircleRequest {
             center_m: [0.04, 0.022],
-            radius_m: 0.003,
+            radius_m: 0.002,
             depth_m: 0.003,
             ..first
         };
@@ -1453,6 +1639,17 @@ mod tests {
         }));
         for hole in holes {
             for z in [hole.prism_height_m, hole.prism_height_m - hole.depth_m] {
+                let expected = [hole.center_m[0], hole.center_m[1], z];
+                assert_eq!(
+                    shell
+                        .edges
+                        .iter()
+                        .filter_map(|e| e.circular_rim)
+                        .filter(|r| near3(r.frame.origin_m, expected)
+                            && (r.radius_m - hole.radius_m).abs() < 1e-10)
+                        .count(),
+                    2
+                );
                 assert!(
                     shell
                         .edges

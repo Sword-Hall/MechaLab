@@ -39,10 +39,29 @@ pub enum SurfaceKind {
     Other,
 }
 
+/// Certified circular native edge, with the center at the picked rim station.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CircularRim {
+    pub frame: PlaneFrame3,
+    pub radius_m: f64,
+}
+impl CircularRim {
+    /// Verify the native topological vertex agrees with the certified curve.
+    pub fn contains_vertex(&self, vertex: [f64; 3]) -> bool {
+        let delta = std::array::from_fn::<_, 3, _>(|i| vertex[i] - self.frame.origin_m[i]);
+        let length = delta.iter().map(|v| v * v).sum::<f64>().sqrt();
+        let height = (0..3)
+            .map(|i| delta[i] * self.frame.normal_unit[i])
+            .sum::<f64>();
+        length.is_finite() && height.abs() <= 1e-8 && (length - self.radius_m).abs() <= 1e-8
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct TopologyEdge {
     pub vertices: [u32; 2],
     pub curve: CurveKind,
+    pub circular_rim: Option<CircularRim>,
     /// Optional bounded native-curve samples for display only. A straight
     /// edge uses its exact vertices instead. Do not use samples for metrology.
     pub display_samples_m: Option<Vec<[f64; 3]>>,
@@ -118,6 +137,20 @@ impl TopologyCatalog {
                 return Err(invalid());
             }
             for edge in &shell.edges {
+                if let Some(rim) = edge.circular_rim {
+                    if edge.curve != CurveKind::Spline
+                        || rim.frame.validate().is_err()
+                        || !rim.radius_m.is_finite()
+                        || rim.radius_m <= 0.0
+                    {
+                        return Err(invalid());
+                    }
+                    for vertex in edge.vertices {
+                        if !rim.contains_vertex(shell.vertices_m[vertex as usize]) {
+                            return Err(invalid());
+                        }
+                    }
+                }
                 if let Some(samples) = &edge.display_samples_m {
                     if samples.len() < 3
                         || samples.len() > 65

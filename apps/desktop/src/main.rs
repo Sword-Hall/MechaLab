@@ -2859,7 +2859,7 @@ impl MechaLabApp {
                 if self.assembly_joint_body_a==Some(body) {self.assembly_joint_frame_a=Some(frame);}
                 else if self.assembly_joint_body_b==Some(body) {self.assembly_joint_frame_b=Some(frame);}
                 self.show_assembly_workbench=true;
-                self.status="Fixed face mating datum added. Review the joint separately; no component moved.".into();
+                self.status="Fixed CAD mating datum added. Review the joint separately; no component moved.".into();
             }
             Err(e)=>self.status=format!("Could not create mating datum: {e}"),
         }

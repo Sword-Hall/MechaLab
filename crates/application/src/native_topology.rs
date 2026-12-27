@@ -93,7 +93,7 @@ impl FaceMatePreview {
         session: &mut crate::DocumentSession,
     ) -> Result<crate::CommandReceipt, String> {
         if session.session_id() != self.session_id || session.revision() != self.revision {
-            return Err("Face mating datum is stale; inspect and review again.".into());
+            return Err("Mating datum is stale; inspect and review again.".into());
         }
         session
             .execute(
@@ -116,6 +116,8 @@ pub enum NativeTopologyError {
     MissingElement,
     #[error("Select an analytic planar native face")]
     NotPlanar,
+    #[error("Select a certified native circular rim edge")]
+    NotCircularRim,
     #[error(
         "Select the single visible occurrence of this result; shared or superseded results are not editable here"
     )]
@@ -323,13 +325,54 @@ impl NativeTopologyReview {
         occurrence: Uuid,
         options: FaceMateOptions,
     ) -> Result<FaceMatePreview, NativeTopologyError> {
+        let TopologyElement::Face(face) = self.resolve(session.document(), reference)? else {
+            return Err(NativeTopologyError::NotPlanar);
+        };
+        let plane = face.planar_frame.ok_or(NativeTopologyError::NotPlanar)?;
+        self.preview_mate_on_plane(session, reference, occurrence, options, plane)
+    }
+
+    /// Create a fixed axis datum at a certified native rim's center/station.
+    /// Only axial offset is allowed; the radius is not a fit verdict.
+    pub fn preview_rim_mate(
+        &self,
+        session: &crate::DocumentSession,
+        reference: &NativeTopologyReference,
+        occurrence: Uuid,
+        axial_offset_m: f64,
+        reverse: bool,
+        twist_rad: f64,
+    ) -> Result<FaceMatePreview, NativeTopologyError> {
+        let TopologyElement::Edge(edge) = self.resolve(session.document(), reference)? else {
+            return Err(NativeTopologyError::NotCircularRim);
+        };
+        let rim = edge
+            .circular_rim
+            .ok_or(NativeTopologyError::NotCircularRim)?;
+        self.preview_mate_on_plane(
+            session,
+            reference,
+            occurrence,
+            FaceMateOptions {
+                offset_m: [0., 0., axial_offset_m],
+                inward: reverse,
+                twist_rad,
+            },
+            rim.frame,
+        )
+    }
+
+    fn preview_mate_on_plane(
+        &self,
+        session: &crate::DocumentSession,
+        reference: &NativeTopologyReference,
+        occurrence: Uuid,
+        options: FaceMateOptions,
+        mut plane: mecha_geometry::PlaneFrame3,
+    ) -> Result<FaceMatePreview, NativeTopologyError> {
         use crate::sketch_placement::{RigidTransform, resolve_rigid_component_transform};
         use mecha_domain::{ReferenceFrame, Transform};
         let document = session.document();
-        let TopologyElement::Face(face) = self.resolve(document, reference)? else {
-            return Err(NativeTopologyError::NotPlanar);
-        };
-        let mut plane = face.planar_frame.ok_or(NativeTopologyError::NotPlanar)?;
         if options
             .offset_m
             .iter()
@@ -376,8 +419,14 @@ impl NativeTopologyReview {
         let local = RigidTransform::from_plane(plane)?;
         let frame = ReferenceFrame::new(
             format!(
-                "Fixed mate datum S{} F{}",
-                reference.address.shell, reference.address.index
+                "Fixed mate datum S{} {}{}",
+                reference.address.shell,
+                if reference.address.kind == mecha_geometry::topology::TopologyKind::Edge {
+                    "E"
+                } else {
+                    "F"
+                },
+                reference.address.index
             ),
             body.id,
             Transform {

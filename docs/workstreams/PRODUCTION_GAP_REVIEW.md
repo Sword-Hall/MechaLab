@@ -86,8 +86,10 @@ autocomplete classifier.
    planar native face datums now preview explicit offsets, normal
    and in-plane twist on the selected rigid occurrence, with a revision-bound
    frame-only Apply. Slider suggestions distinguish axis collinearity from
-   full frame orientation. Remaining: analytic round axes, edge-derived
-   directions, associative mates, broader nonlinear positioning, joint
+   full frame orientation. Certified native circular edges now expose the actual
+   center/radius/station and reviewed axial anchor, sign and twist. Remaining:
+   broader curve support, exact cylindrical surfaces, straight-edge directions,
+   associative mates, broader nonlinear positioning, joint
    limits, nested assemblies, and contact.
 4. **Physical fit + motion release gate:** one non-user-owned synthetic
    board/enclosure and articulated robot fixture exercises import, sketch
