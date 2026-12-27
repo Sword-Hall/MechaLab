@@ -397,9 +397,16 @@ commands as one history step. Discard, changed form selections, stale
 receipts or failed checks leave the live project unchanged. The old
 post-joint correction remains a distinct explicitly reviewed workflow.
 The combined desktop alignment action now additionally requires **Check
-alignment path**. The only supported motion is linear interpolation of the
-body origin plus shortest-arc rigid rotation; ambiguous half-turns require
-an intermediate pose. A blue trace of the full local bounds center
+alignment path**. Each supported motion segment uses linear interpolation of the
+body origin plus shortest-arc rigid rotation; ambiguous half-turns remain
+unverified. The optional **Use offset detour** route adds an explicit world
+XYZ translation (0.001–1000 mm in total), aligns while offset, then returns
+to the same reviewed destination. All three segments share the interval
+budget and check every stationary occurrence; warnings report the segment
+as a fraction of the entire three-segment route, not elapsed time.
+Changing the detour or gap invalidates the review; Apply rechecks the exact
+selected route. This is a bounded user-authored detour, not automatic
+pathfinding. A blue trace of the full local bounds center
 illustrates this path (not a collision sample). Review transforms complete,
 digest-verified source mesh bounds for every stationary occurrence, including
 the intended mate; at each interval midpoint the moving box is inflated by
@@ -411,6 +418,6 @@ Endpoint touching, insufficient separation or overlap is a possible warning,
 not exact collision evidence. Missing/stale meshes, meshless leaves, half
 turns or exhausted interval budgets are unverified. Apply is disabled
 without a clear current review and rechecks on click; the original geometric
-transaction still validates the mate. This is not a search for alternative
-paths, an exact surface/contact test, or load or real hardware verification.
+transaction still validates the mate. This is not a general search for alternative paths, an exact
+surface/contact test, or load or real hardware verification.
 Create joint at current pose remains separate.

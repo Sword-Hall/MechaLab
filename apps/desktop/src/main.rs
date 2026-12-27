@@ -397,7 +397,8 @@ struct MechaLabApp {
     new_joint_moving_body: Option<Uuid>,
     pending_new_joint_alignment: Option<mecha_application::pre_joint_alignment::NewJointAlignmentPreview>,
     alignment_sweep_gap_mm: f64,
-    alignment_sweep_review: Option<(mecha_application::pre_joint_alignment::NewJointAlignmentPreview, f64, Result<mecha_application::alignment_sweep::SweepReview,String>)>,
+    alignment_route: mecha_application::alignment_sweep::AlignmentRoute,
+    alignment_sweep_review: Option<(mecha_application::pre_joint_alignment::NewJointAlignmentPreview, f64, Result<mecha_application::alignment_sweep::SweepReview,String>,mecha_application::alignment_sweep::AlignmentRoute)>,
     assembly_mode: KinematicMode,
     assembly_frame_translation_tolerance_mm: f64,
     assembly_frame_angle_tolerance_deg: f64,
@@ -582,6 +583,7 @@ impl Default for MechaLabApp {
             new_joint_moving_body: None,
             pending_new_joint_alignment: None,
             alignment_sweep_gap_mm: 0.,
+            alignment_route: Default::default(),
             alignment_sweep_review: None,
             assembly_mode: KinematicMode::Spatial,
             assembly_frame_translation_tolerance_mm: 0.1,
@@ -4413,14 +4415,14 @@ impl MechaLabApp {
 
     fn apply_pre_joint_alignment_after_sweep(&mut self, p:mecha_application::pre_joint_alignment::NewJointAlignmentPreview) {
         // Recheck current mesh digests/bounds immediately before any mutation.
-        let report=mecha_application::alignment_sweep::review_alignment_sweep(&self.session,&p,self.alignment_sweep_gap_mm*0.001,
+        let report=mecha_application::alignment_sweep::review_alignment_route(&self.session,&p,self.alignment_sweep_gap_mm*0.001,self.alignment_route,
             |id|self.viewport_mesh_cache.get(&id).map(|m|m.measurement_bounds()));
         if report.as_ref().is_ok_and(|r|r.clear()){
             self.apply_pre_joint_alignment(p);
             self.alignment_sweep_review=None;
         }else{
             self.status="Alignment path no longer verified; joint not created.".into();
-            self.alignment_sweep_review=Some((p,self.alignment_sweep_gap_mm,report));
+            self.alignment_sweep_review=Some((p,self.alignment_sweep_gap_mm,report,self.alignment_route));
         }
     }
 
@@ -4768,15 +4770,31 @@ impl MechaLabApp {
                                 ui.weak("X-ray proposal. Teal/red indicates joint geometry only. No pose or joint has changed.");
                                 ui.separator();
                                 ui.strong("Continuous path clearance");
-                                ui.weak(mecha_application::alignment_sweep::PATH_LABEL);
+                                use mecha_application::alignment_sweep::{AlignmentRoute,SweepStatus};
+                                let mut detour=matches!(self.alignment_route,AlignmentRoute::Offset{..});
+                                if ui.checkbox(&mut detour,"Use offset detour").changed(){
+                                    self.alignment_route=if detour{AlignmentRoute::Offset{world_m:[0.,0.,0.01]}}else{AlignmentRoute::Direct};
+                                }
+                                if let AlignmentRoute::Offset{world_m}= &mut self.alignment_route {
+                                    ui.horizontal_wrapped(|ui|{
+                                        ui.label("World offset (mm)");
+                                        for (i,axis) in ["X","Y","Z"].into_iter().enumerate(){
+                                            let mut mm=world_m[i]*1000.;
+                                            if ui.add(egui::DragValue::new(&mut mm).range(-1000.0..=1000.0).speed(0.1).prefix(format!("{axis} "))).changed(){
+                                                world_m[i]=mm*0.001;
+                                            }
+                                        }
+                                    });
+                                    ui.weak("Move away, align at the offset, then return. All three segments must pass.");
+                                }
+                                ui.weak(self.alignment_route.label());
                                 ui.add(egui::DragValue::new(&mut self.alignment_sweep_gap_mm).range(0.0..=1000.0).speed(0.1).suffix(" mm gap"));
                                 if ui.add_enabled(!alignment_locked && p.can_apply(),egui::Button::new("Check alignment path")).clicked(){
-                                    review_alignment_sweep_request=Some((p.clone(),self.alignment_sweep_gap_mm));
+                                    review_alignment_sweep_request=Some((p.clone(),self.alignment_sweep_gap_mm,self.alignment_route));
                                 }
-                                use mecha_application::alignment_sweep::SweepStatus;
-                                let current=self.alignment_sweep_review.as_ref().filter(|(old,gap,_)|old==p && *gap==self.alignment_sweep_gap_mm);
-                                let clear=current.is_some_and(|(_,_,r)|r.as_ref().is_ok_and(|r|r.clear()));
-                                match current.map(|(_,_,r)|r){
+                                let current=self.alignment_sweep_review.as_ref().filter(|(old,gap,_,route)|old==p && *gap==self.alignment_sweep_gap_mm && *route==self.alignment_route);
+                                let clear=current.is_some_and(|(_,_,r,_)|r.as_ref().is_ok_and(|r|r.clear()));
+                                match current.map(|(_,_,r,_)|r){
                                     Some(Ok(r))=>match &r.status{
                                         SweepStatus::Clear=>{ui.colored_label(Color32::LIGHT_GREEN,format!("Clear under source mesh bounds · {} stationary occurrences · {} intervals",r.checked_occurrences,r.intervals));}
                                         SweepStatus::PossibleInterference{name,interval,..}=>{ui.colored_label(Color32::LIGHT_RED,format!("Possible interference / insufficient gap: {name} at {:.2}–{:.2}% of path",interval[0]*100.,interval[1]*100.));}
@@ -5275,20 +5293,20 @@ impl MechaLabApp {
             if let Some((joint,moving,revision,tolerance))=preview_new_joint_request{
                 if self.session.revision()==revision && tolerance==MatingFrameTolerance::new(self.assembly_frame_translation_tolerance_mm*0.001,self.assembly_frame_angle_tolerance_deg.to_radians()){
                     match mecha_application::pre_joint_alignment::preview_new_joint_alignment(&self.session,joint,moving,tolerance){
-                        Ok(p)=>{self.status=if p.can_apply(){"Alignment preview ready; review before applying.".into()}else{"Alignment blocked; review connected-joint effects.".into()};self.pending_new_joint_alignment=Some(p);}
+                        Ok(p)=>{self.status=if p.can_apply(){"Alignment preview ready; review before applying.".into()}else{"Alignment blocked; review connected-joint effects.".into()};self.pending_new_joint_alignment=Some(p);self.alignment_route=Default::default();self.alignment_sweep_review=None;}
                         Err(e)=>{self.status=format!("Could not preview new joint: {e}");self.pending_new_joint_alignment=None;}
                     }
                 }
             }
-            if let Some((p,gap))=review_alignment_sweep_request{
-                let report=mecha_application::alignment_sweep::review_alignment_sweep(&self.session,&p,gap*0.001,
+            if let Some((p,gap,route))=review_alignment_sweep_request{
+                let report=mecha_application::alignment_sweep::review_alignment_route(&self.session,&p,gap*0.001,route,
                     |id|self.viewport_mesh_cache.get(&id).map(|m|m.measurement_bounds()));
-                self.alignment_sweep_review=Some((p,gap,report));
+                self.alignment_sweep_review=Some((p,gap,report,route));
             }
             if let Some(p)=apply_new_joint_request{self.apply_pre_joint_alignment_after_sweep(p);}
         }
 
-        if self.alignment_sweep_review.as_ref().is_some_and(|(p,_,_)|self.pending_new_joint_alignment.as_ref()!=Some(p)){
+        if self.alignment_sweep_review.as_ref().is_some_and(|(p,gap,_,route)|self.pending_new_joint_alignment.as_ref()!=Some(p)||*gap!=self.alignment_sweep_gap_mm||*route!=self.alignment_route){
             self.alignment_sweep_review=None;
         }
         if dismiss_correction_preview {
@@ -5722,6 +5740,7 @@ impl MechaLabApp {
                 && Some(p.joint.frame_b_id) == self.assembly_joint_frame_b
                 && Some(p.correction.moving_body_id) == self.new_joint_moving_body)
             .cloned();
+        self.viewport_scratch.alignment_route=self.alignment_route;
         self.viewport_scratch.assembly_constraint_marks.clear();
         if !self.show_sketch_workbench {
             self.viewport_scratch.assembly_constraint_marks.extend_from_slice(self.assembly_constraint_overlay.marks(&self.session,tolerance));
@@ -7336,6 +7355,10 @@ mod coworker_desktop_tests{
         };
         let output=viewport(&mut app);
         assert!(app.viewport_scratch.new_joint_alignment.is_some());
+        app.alignment_route=mecha_application::alignment_sweep::AlignmentRoute::Offset{world_m:[0.,0.,0.01]};
+        viewport(&mut app);assert_eq!(app.viewport_scratch.alignment_route,app.alignment_route);
+        app.alignment_route=Default::default();
+
         assert!(output.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text().contains("anchors only"))));
         app.show_sketch_workbench=true;viewport(&mut app);assert!(app.viewport_scratch.new_joint_alignment.is_none());
         app.show_sketch_workbench=false;app.show_assembly_workbench=false;viewport(&mut app);assert!(app.viewport_scratch.new_joint_alignment.is_none());
@@ -7351,6 +7374,9 @@ mod coworker_desktop_tests{
         assert_eq!(app.session.document(),&doc);
         assert!(app.alignment_sweep_review.as_ref().unwrap().2.is_err());
         assert!(app.status.contains("joint not created"));
+        app.alignment_route=mecha_application::alignment_sweep::AlignmentRoute::Offset{world_m:[0.,0.,0.01]};
+        draw(&mut app);assert!(app.alignment_sweep_review.is_none());
+        app.alignment_route=Default::default();
         // Independently retain the existing low-level geometric transaction test.
         app.apply_pre_joint_alignment(preview.clone());
         assert_eq!(app.session.document().joints,vec![joint]);assert_eq!(app.selected_component,Some(component_id));

@@ -1111,6 +1111,7 @@ pub struct ViewportScratch {
     pub(crate) assembly_constraint_marks: Vec<crate::assembly_constraint_overlay::Mark>,
     /// Current reviewed new-joint ghost. Never part of render/pick targets.
     pub(crate) new_joint_alignment: Option<mecha_application::pre_joint_alignment::NewJointAlignmentPreview>,
+    pub(crate) alignment_route:mecha_application::alignment_sweep::AlignmentRoute,
     /// Monotonic token used to reject late geometry-worker preview results.
     #[cfg(test)]
     transient_preview_generation: u64,
@@ -2452,7 +2453,7 @@ fn draw_internal(
             draw_assembly_origin_only(&painter,rect,camera,basis,&scratch.assembly_constraint_marks,
                 &scratch.world_transform_cache,*selected_component);
             if let Some(preview)=&scratch.new_joint_alignment {
-                draw_new_joint_origin_only(&painter,rect,camera,basis,project,mesh_cache,preview);
+                draw_new_joint_origin_only(&painter,rect,camera,basis,project,mesh_cache,preview,scratch.alignment_route);
             }
         }
         draw_sketch_radial_menu(ui, scratch);
@@ -3030,7 +3031,7 @@ fn draw_internal(
                     project_screen(egui::pos2(v[0] as f32,v[1] as f32))
                 });
             if let Some(preview)=&scratch.new_joint_alignment {
-                draw_new_joint_alignment(&painter,rect,project,mesh_cache,preview,|world|{
+                draw_new_joint_alignment(&painter,rect,project,mesh_cache,preview,scratch.alignment_route,|world|{
                     let v=project_camera_point(world,basis);
                     project_screen(egui::pos2(v[0] as f32,v[1] as f32))
                 });
@@ -3557,7 +3558,7 @@ fn draw_internal(
                 project_screen(egui::pos2(v[0] as f32,v[1] as f32))
             });
         if let Some(preview)=&scratch.new_joint_alignment {
-            draw_new_joint_alignment(&painter,rect,project,mesh_cache,preview,|world|{
+            draw_new_joint_alignment(&painter,rect,project,mesh_cache,preview,scratch.alignment_route,|world|{
                 let v=project_camera_point(world,basis);
                 project_screen(egui::pos2(v[0] as f32,v[1] as f32))
             });
@@ -3726,11 +3727,15 @@ fn draw_new_joint_origin_only(
     painter:&egui::Painter,rect:egui::Rect,camera:&ViewportCamera,basis:CameraBasis,
     project:&ProjectDocument,meshes:&HashMap<Uuid,ViewportMesh>,
     preview:&mecha_application::pre_joint_alignment::NewJointAlignmentPreview,
+    route:mecha_application::alignment_sweep::AlignmentRoute,
 ) {
     let mut points=preview.original_anchors_m.to_vec();
     points.extend(preview.proposed_anchors_m);
     points.push(preview.correction.original_component_transform.position_m);
     points.push(preview.correction.proposed_component_transform.position_m);
+    if let Ok(trace)=mecha_application::alignment_sweep::alignment_route_trace(preview,route,[0.;3]){
+        points.extend(trace);
+    }
     let mut lo=[f64::INFINITY;2]; let mut hi=[f64::NEG_INFINITY;2];
     for p in points {
         let v=project_camera_point(p,basis);
@@ -3740,7 +3745,7 @@ fn draw_new_joint_origin_only(
     let center=[(lo[0]+hi[0])*0.5,(lo[1]+hi[1])*0.5];
     let scale=rect.width().min(rect.height())*0.65/(hi[0]-lo[0]).max(hi[1]-lo[1]).max(0.01) as f32*camera.zoom as f32;
     let screen=rect.center()+Vec2::new(camera.pan[0],camera.pan[1]);
-    draw_new_joint_alignment(painter,rect,project,meshes,preview,|p|{
+    draw_new_joint_alignment(painter,rect,project,meshes,preview,route,|p|{
         let v=project_camera_point(p,basis);
         egui::pos2(screen.x+(v[0]-center[0]) as f32*scale,screen.y-(v[1]-center[1]) as f32*scale)
     });
@@ -3753,6 +3758,7 @@ fn draw_new_joint_alignment(
     painter:&egui::Painter,rect:egui::Rect,project:&ProjectDocument,
     meshes:&HashMap<Uuid,ViewportMesh>,
     preview:&mecha_application::pre_joint_alignment::NewJointAlignmentPreview,
+    route:mecha_application::alignment_sweep::AlignmentRoute,
     project_point:impl Fn([f64;3])->egui::Pos2,
 ) {
     let Some((pose,mesh))=joint_ghost_geometry(project,meshes,preview) else{return;};
@@ -3790,16 +3796,22 @@ fn draw_new_joint_alignment(
     // bounds. The polyline is for viewing only; interval checks do not sample it.
     if let Some(mesh)=mesh {
         let center=std::array::from_fn(|i|(mesh.local_bounds_min[i]+mesh.local_bounds_max[i])*0.5);
-        if let Ok(trace)=mecha_application::alignment_sweep::alignment_trace(preview,center) {
+        if let Ok(trace)=mecha_application::alignment_sweep::alignment_route_trace(preview,route,center) {
             for segment in trace.windows(2){
                 line(project_point(segment[0]),project_point(segment[1]),Stroke::new(1.5,Color32::LIGHT_BLUE));
             }
         }
     }
+    // Draw the actual body-origin path, not a misleading direct chord for a detour.
+    if let Ok(trace)=mecha_application::alignment_sweep::alignment_route_trace(preview,route,[0.;3]){
+        for segment in trace.windows(2){
+            line(project_point(segment[0]),project_point(segment[1]),Stroke::new(1.,color));
+        }
+    }
     // Component-origin displacement alone does not describe rotating geometry.
     let old=project_point(preview.correction.original_component_transform.position_m);
     let new=project_point(pose.origin);
-    line(old,new,Stroke::new(1.5,color));
+    if matches!(route,mecha_application::alignment_sweep::AlignmentRoute::Direct){line(old,new,Stroke::new(1.5,color));}
     if finite(old){painter.circle_stroke(old,3.,Stroke::new(1.,Color32::GRAY));}
     if finite(new){painter.circle_filled(new,3.,color);}
     let before=preview.original_anchors_m.map(&project_point);
@@ -3821,8 +3833,8 @@ fn draw_new_joint_alignment(
         }
     }
     painter.text(rect.left_top()+Vec2::new(12.,48.),Align2::LEFT_TOP,
-        format!("{} joint ghost · {mode} · blue = path trace · not a collision check",
-            if preview.can_apply(){"Proposed"}else{"Blocked"}),
+        format!("{} joint ghost · {mode} · {} · not a collision check",
+            if preview.can_apply(){"Proposed"}else{"Blocked"},route.label()),
         FontId::proportional(11.),color);
 }
 
@@ -5666,16 +5678,16 @@ mod tests {
         let rect=egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1000.,700.));
         let project_point=|p:[f64;3]|egui::pos2(500.+p[0] as f32*10000.,350.-p[1] as f32*10000.);
         let ctx=egui::Context::default();
-        let draw=|p:&mecha_application::pre_joint_alignment::NewJointAlignmentPreview,cache:&HashMap<Uuid,ViewportMesh>|{
+        let draw=|p:&mecha_application::pre_joint_alignment::NewJointAlignmentPreview,cache:&HashMap<Uuid,ViewportMesh>,route:mecha_application::alignment_sweep::AlignmentRoute|{
             let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(rect),..Default::default()},|ui|{
                 egui::CentralPanel::default().show(ui,|ui|{
-                    draw_new_joint_alignment(ui.painter(),rect,&doc,cache,p,project_point);
+                    draw_new_joint_alignment(ui.painter(),rect,&doc,cache,p,route,project_point);
                 });
             });
             out.textures_delta.clear();
             out.shapes
         };
-        let painted=draw(&preview,&cache);
+        let painted=draw(&preview,&cache,Default::default());
         let lines=painted.iter().filter_map(|s|match &s.shape{
             egui::Shape::LineSegment{points,stroke} if stroke.color==JOINT_GHOST_READY=>Some(*points),
             _=>None,
@@ -5684,6 +5696,17 @@ mod tests {
         assert!(lines.contains(&[project_point(world[1]),project_point(world[2])]));
         assert!(!lines.contains(&[project_point([0.,0.,0.]),project_point([0.005,0.,0.])]));
         assert!(painted.iter().any(|s|matches!(&s.shape,egui::Shape::Circle(c) if c.radius==8. && c.center.distance(project_point([0.,0.,0.]))<0.01)));
+        let route=mecha_application::alignment_sweep::AlignmentRoute::Offset{world_m:[0.,0.01,0.]};
+        let detour=draw(&preview,&cache,route);
+        let trace=mecha_application::alignment_sweep::alignment_route_trace(&preview,route,[0.0025,0.0015,0.]).unwrap();
+        let blue:Vec<_>=detour.iter().filter_map(|s|match &s.shape{
+            egui::Shape::LineSegment{points,stroke} if stroke.color==Color32::LIGHT_BLUE=>Some(*points),
+            _=>None
+        }).collect();
+        assert_eq!(blue.len(),48);
+        assert!(blue.contains(&[project_point(trace[16]),project_point(trace[17])]));
+        assert!(blue.contains(&[project_point(trace[47]),project_point(trace[48])]));
+        assert!(detour.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text().contains("Offset → align → return"))));
         // The same drawer is used on the normal CPU viewport; ghost lines do
         // not change picking selection or either occurrence's authored pose.
         let mut scratch=ViewportScratch::default();scratch.new_joint_alignment=Some(preview.clone());
@@ -5698,16 +5721,16 @@ mod tests {
         assert_eq!(scratch.world_transform_cache.get(&id).unwrap().origin,[0.,0.,0.]);
         // LOD fallback uses 12 oriented box edges, not the incomplete triangles.
         cache.get_mut(&asset_id).unwrap().display_lod_stride=2;
-        let dense=draw(&preview,&cache);
+        let dense=draw(&preview,&cache,Default::default());
         assert!(dense.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text().contains("oriented mesh bounds"))));
         // A blocked preview stays visible but its proposed marks are red.
         let mut blocked=preview.clone();
         blocked.blockers.push(mecha_application::pre_joint_alignment::AlignmentBlocker{joint_id:Uuid::new_v4(),name:"Neighbor".into(),reason:"Blocked in test".into()});
-        let out=draw(&blocked,&cache);
+        let out=draw(&blocked,&cache,Default::default());
         assert!(out.iter().any(|s|matches!(&s.shape,egui::Shape::LineSegment{stroke,..} if stroke.color==JOINT_GHOST_BLOCKED)));
         cache.get_mut(&asset_id).unwrap().source_sha256="c".repeat(64);
         assert!(joint_ghost_geometry(&doc,&cache,&preview).unwrap().1.is_none());
-        let missing=draw(&preview,&cache);
+        let missing=draw(&preview,&cache,Default::default());
         assert!(missing.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text().contains("anchors only"))));
     }
 

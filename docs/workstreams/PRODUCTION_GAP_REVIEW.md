@@ -101,8 +101,10 @@ autocomplete classifier.
    shortest-arc alignment now covers both translation and rotation with
    interval bounds, stationary mate inclusion and no pass on missing geometry
    or budget exhaustion. A clear review is required for the combined desktop
-   action. Exact surface contact, alternative paths and physical insertion
-   remain separate gates.
+   action. A user-authored world offset now reviews all three detour segments
+   (move away, align, return) under one shared budget and illustrates the
+   same route without editing CAD. Route changes invalidate the receipt.
+   Automatic path search, exact contact and physical insertion remain gates.
 4. **Physical fit + motion release gate:** one non-user-owned synthetic
    board/enclosure and articulated robot fixture exercises import, sketch
    edit, recompute, assembly, verified geometry, simulation, sensor

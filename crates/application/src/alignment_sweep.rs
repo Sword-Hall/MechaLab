@@ -15,6 +15,44 @@ use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 pub const PATH_LABEL: &str = "Linear body origin + shortest-arc rotation";
+/// Both routes use identical rigid interpolation within each segment.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum AlignmentRoute {
+    #[default]
+    Direct,
+    /// Translate away in world coordinates, align at that offset, return.
+    Offset { world_m: [f64; 3] },
+}
+impl AlignmentRoute {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Direct => PATH_LABEL,
+            Self::Offset { .. } => "Offset → align → return (world axes)",
+        }
+    }
+    fn paths(self, start: &Transform, end: &Transform) -> Result<Vec<Path>, String> {
+        match self {
+            Self::Direct => Ok(vec![Path::new(start, end)?]),
+            Self::Offset { world_m } => {
+                let length = Vector3::from(world_m).norm();
+                if !length.is_finite() || !(1e-6..=1.).contains(&length) {
+                    return Err("Detour offset must be 0.001–1000 mm in length.".into());
+                }
+                let mut away = start.clone();
+                let mut approach = end.clone();
+                for i in 0..3 {
+                    away.position_m[i] += world_m[i];
+                    approach.position_m[i] += world_m[i];
+                }
+                Ok(vec![
+                    Path::new(start, &away)?,
+                    Path::new(&away, &approach)?,
+                    Path::new(&approach, end)?,
+                ])
+            }
+        }
+    }
+}
 const MAX_INTERVALS: usize = 16_384;
 const MAX_DEPTH: u8 = 16;
 
@@ -110,6 +148,27 @@ pub fn alignment_trace(
     }))
 }
 
+/// Sample the same route for display; this is not the clearance algorithm.
+pub fn alignment_route_trace(
+    preview: &NewJointAlignmentPreview,
+    route: AlignmentRoute,
+    point: [f64; 3],
+) -> Result<Vec<[f64; 3]>, String> {
+    let paths = route.paths(
+        &preview.correction.original_component_transform,
+        &preview.correction.proposed_component_transform,
+    )?;
+    let mut trace = Vec::with_capacity(paths.len() * 16 + 1);
+    for (index, path) in paths.iter().enumerate() {
+        for i in if index == 0 { 0..17 } else { 1..17 } {
+            let t = i as f64 / 16.;
+            let q = path.orientation * UnitQuaternion::from_scaled_axis(path.rotation * t);
+            trace.push((path.start + path.delta * t + q * Vector3::from(point)).into());
+        }
+    }
+    Ok(trace)
+}
+
 fn corners(b: WorldAabb) -> [[f64; 3]; 8] {
     std::array::from_fn(|i| {
         std::array::from_fn(|a| {
@@ -200,6 +259,16 @@ pub fn review_alignment_sweep<'a>(
     session: &DocumentSession,
     preview: &NewJointAlignmentPreview,
     gap_m: f64,
+    lookup: impl FnMut(Uuid) -> Option<CachedMeshBounds<'a>>,
+) -> Result<SweepReview, String> {
+    review_alignment_route(session, preview, gap_m, AlignmentRoute::Direct, lookup)
+}
+
+pub fn review_alignment_route<'a>(
+    session: &DocumentSession,
+    preview: &NewJointAlignmentPreview,
+    gap_m: f64,
+    route: AlignmentRoute,
     mut lookup: impl FnMut(Uuid) -> Option<CachedMeshBounds<'a>>,
 ) -> Result<SweepReview, String> {
     ClearanceTolerance::new(gap_m).map_err(|e| e.to_string())?;
@@ -235,7 +304,7 @@ pub fn review_alignment_sweep<'a>(
     {
         return Err("Moving occurrence is no longer an independent root leaf.".into());
     }
-    let path = Path::new(
+    let paths = route.paths(
         &c.original_component_transform,
         &c.proposed_component_transform,
     )?;
@@ -288,26 +357,30 @@ pub fn review_alignment_sweep<'a>(
     let mut budget = MAX_INTERVALS;
     let mut checked = 0;
     let mut status = SweepStatus::Clear;
-    for (occurrence, obstacle) in obstacles {
-        let result = check_pair(&path, local, obstacle, gap_m, &mut budget)?;
+    'pairs: for (occurrence, obstacle) in obstacles {
         checked += 1;
-        match result {
-            PairResult::Clear => {}
-            PairResult::Possible(interval) => {
-                status = SweepStatus::PossibleInterference {
-                    occurrence: occurrence.id,
-                    name: occurrence.name.clone(),
-                    interval,
-                };
-                break;
-            }
-            PairResult::Uncertain(interval) => {
-                status = SweepStatus::Indeterminate {
-                    occurrence: occurrence.id,
-                    name: occurrence.name.clone(),
-                    interval,
-                };
-                break;
+        for (segment, path) in paths.iter().enumerate() {
+            let result = check_pair(path, local, obstacle, gap_m, &mut budget)?;
+            let global =
+                |interval: [f64; 2]| interval.map(|t| (segment as f64 + t) / paths.len() as f64);
+            match result {
+                PairResult::Clear => {}
+                PairResult::Possible(interval) => {
+                    status = SweepStatus::PossibleInterference {
+                        occurrence: occurrence.id,
+                        name: occurrence.name.clone(),
+                        interval: global(interval),
+                    };
+                    break 'pairs;
+                }
+                PairResult::Uncertain(interval) => {
+                    status = SweepStatus::Indeterminate {
+                        occurrence: occurrence.id,
+                        name: occurrence.name.clone(),
+                        interval: global(interval),
+                    };
+                    break 'pairs;
+                }
             }
         }
     }
@@ -455,12 +528,78 @@ mod tests {
             } else {
                 assert!(r.clear());
             }
+            let route = AlignmentRoute::Offset {
+                world_m: [0., 0., 0.01],
+            };
+            let detour = review_alignment_route(&session, &p, 0.001, route, lookup).unwrap();
+            assert!(detour.clear());
+            let via = alignment_route_trace(&p, route, [0.04, 0., 0.]).unwrap();
+            assert_eq!(via.len(), 49);
+            assert!((via[16][2] - 0.01).abs() < 1e-12 && (via[32][2] - 0.01).abs() < 1e-12);
+            assert!(via[48][2].abs() < 1e-12);
+            assert!(
+                review_alignment_route(
+                    &session,
+                    &p,
+                    0.,
+                    AlignmentRoute::Offset { world_m: [0.; 3] },
+                    lookup
+                )
+                .is_err()
+            );
             let trace = alignment_trace(&p, [0.04, 0., 0.]).unwrap();
             assert!((trace[4][0] - 0.0369551813).abs() < 1e-9);
             assert!(review_alignment_sweep(&session, &p, 0., |_| None).is_err());
             let other = DocumentSession::new_clean(doc.clone()).unwrap();
             assert!(review_alignment_sweep(&other, &p, 0., lookup).is_err());
             assert_eq!(session.document(), &doc);
+        }
+    }
+
+    #[test]
+    fn offset_route_checks_all_three_segments_and_rejects_invalid_offsets() {
+        let a = Transform::identity();
+        let mut b = a.clone();
+        b.position_m = [0.04, 0., 0.];
+        let moving = cube([0.; 3]);
+        let route = AlignmentRoute::Offset {
+            world_m: [0., 0.01, 0.],
+        };
+        let paths = route.paths(&a, &b).unwrap();
+        assert_eq!(paths.len(), 3);
+        for (i, center) in [[0., 0.005, 0.], [0.02, 0.01, 0.], [0.04, 0.005, 0.]]
+            .into_iter()
+            .enumerate()
+        {
+            for (j, path) in paths.iter().enumerate() {
+                let result =
+                    check_pair(path, moving, cube(center), 0., &mut MAX_INTERVALS.clone()).unwrap();
+                assert_eq!(
+                    result == PairResult::Clear,
+                    i != j,
+                    "segment {j} blocker {i}"
+                );
+            }
+        }
+        // Direct center obstacle is bypassed by the offset route.
+        let obstacle = cube([0.02, 0., 0.]);
+        assert!(matches!(
+            check_pair(
+                &Path::new(&a, &b).unwrap(),
+                moving,
+                obstacle,
+                0.,
+                &mut MAX_INTERVALS.clone()
+            )
+            .unwrap(),
+            PairResult::Possible(_)
+        ));
+        assert!(paths.iter().all(|p| {
+            check_pair(p, moving, obstacle, 0.001, &mut MAX_INTERVALS.clone()).unwrap()
+                == PairResult::Clear
+        }));
+        for world_m in [[0.; 3], [f64::NAN, 0., 0.], [2., 0., 0.]] {
+            assert!(AlignmentRoute::Offset { world_m }.paths(&a, &b).is_err());
         }
     }
 
