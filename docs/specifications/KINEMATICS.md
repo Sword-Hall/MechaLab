@@ -331,3 +331,28 @@ fixed frame; no body, joint, geometry or placement is silently changed.
 A stale receipt cannot apply. A cylindrical mate can allow axial travel;
 a revolute mate needs coincident anchors. Radius does not establish
 clearance, cylinder surface validity, or shaft/bore interference.
+
+## Edge-defined mating orientation
+
+The native face and circular-rim datum panels now offer an **In-plane +X
+direction** selector. Select one verified native straight line edge from the
+same shell: for a planar datum it must belong to the actual face boundary
+(including inner wires), and for a rim it must be perpendicular to the
+certified axis. The selector lists the exact edge address, length and
+body-local endpoints, not a tessellation edge. It shows up to 128 eligible
+directions in stable catalog order. Curved edges, unrelated face edges,
+degenerate lines below 10 nm and oblique directions (absolute axis dot
+product greater than 1e-8) are refused, not silently projected to the plane.
+The selected edge is checked against the same immutable native result as
+the datum, and the selected occurrence is unchanged. Changing the datum
+or occurrence resets the selection.
+
+The ordered native endpoints define +X. The user may reverse the edge,
+reverse +Z, or add a reviewed twist. The original face/rim origin and
+offset basis remain unchanged, so choosing an edge never silently relocates
+a hinge anchor; radial offsets on rim datums are still refused. World
+origin and +X/+Z are previewed before the single fixed frame is applied.
+A right-angle edge choice can therefore distinguish two geometrically
+coaxial slider mates with different locked orientations. This does not
+automatically move a body, create a joint, establish physical clearance,
+or promise associative edge naming through rebuilds.

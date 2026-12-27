@@ -392,11 +392,39 @@ pub(crate) struct NativeTopologyWorkbench {
     rim_axial_mm: f64,
     rim_reverse: bool,
     rim_twist_deg: f64,
+    mate_direction_key: Option<(TopologyAddress, Option<Uuid>)>,
+    mate_direction: Option<TopologyAddress>,
+    mate_direction_reverse: bool,
     hole_center_mm: [f64; 2],
     hole_diameter_mm: f64,
     blind_depth_mm: f64,
     extra_blind_holes_mm: Vec<([f64; 2], f64, f64)>,
     blind_group_draft: Option<Vec<BlindCircleEditRow>>,
+}
+
+fn draw_mate_edge_selector(
+    ui:&mut egui::Ui, review:&NativeTopologyReview, doc:&ProjectDocument,
+    datum:TopologyAddress, selected:&mut Option<TopologyAddress>, reverse:&mut bool,
+) {
+    let Ok(candidates)=review.reference(doc,datum).and_then(|r|review.mate_edge_directions(doc,&r)) else {
+        *selected=None;return;
+    };
+    if selected.is_some_and(|id|!candidates.iter().any(|c|c.address==id)){*selected=None;}
+    if candidates.is_empty(){ui.weak("No eligible straight edges for the in-plane direction.");return;}
+    let label=|c:&mecha_application::native_topology::MateEdgeDirection| {
+        let a=c.start_m.map(|v|v*1000.);let b=c.end_m.map(|v|v*1000.);
+        format!("E{} · {:.2} mm · [{:.2},{:.2},{:.2}] → [{:.2},{:.2},{:.2}]",c.address.index,c.length_m*1000.,a[0],a[1],a[2],b[0],b[1],b[2])
+    };
+    egui::ComboBox::from_label("In-plane +X direction").selected_text(
+        candidates.iter().find(|c|Some(c.address)==*selected).map(&label).unwrap_or_else(||"Native basis (manual twist)".into())
+    ).show_ui(ui,|ui|{
+        ui.selectable_value(selected,None,"Native basis (manual twist)");
+        for c in &candidates {ui.selectable_value(selected,Some(c.address),label(c));}
+    });
+    if selected.is_some(){
+        ui.checkbox(reverse,"Reverse selected edge direction");
+        ui.weak("Edge determines +X before optional twist. Anchor and offsets stay in the original datum basis.");
+    }
 }
 
 impl Key {
@@ -515,6 +543,9 @@ impl NativeTopologyWorkbench {
         self.rim_axial_mm=0.;
         self.rim_reverse=false;
         self.rim_twist_deg=0.;
+        self.mate_direction_key=None;
+        self.mate_direction=None;
+        self.mate_direction_reverse=false;
         self.hole_center_mm = [10.0, 10.0];
         self.hole_diameter_mm = 4.0;
         self.blind_depth_mm = 2.0;
@@ -688,6 +719,12 @@ impl NativeTopologyWorkbench {
                     for c in candidates { ui.selectable_value(&mut self.occurrence, Some(c.id), c.name.as_str()); }
                 });
             }
+            let direction_key=(address,self.occurrence);
+            if self.mate_direction_key!=Some(direction_key){
+                self.mate_direction_key=Some(direction_key);
+                self.mate_direction=None;
+                self.mate_direction_reverse=false;
+            }
             if address.kind == TopologyKind::Edge {
                 ui.separator();
                 ui.strong("Circular rim axis datum");
@@ -698,9 +735,15 @@ impl NativeTopologyWorkbench {
                         ui.weak("Fixed axis at this picked rim station. Not a cylinder or physical-fit check. Offset along canonical axis before reversal.");
                         ui.add(egui::DragValue::new(&mut self.rim_axial_mm).prefix("Axial anchor ").suffix(" mm").range(-1000.0..=1000.0).speed(0.1));
                         ui.checkbox(&mut self.rim_reverse,"Reverse +Z");
-                        ui.add(egui::DragValue::new(&mut self.rim_twist_deg).prefix("Twist ").suffix("°").range(-360.0..=360.0));
+                        draw_mate_edge_selector(ui,&ready.review,doc,address,&mut self.mate_direction,&mut self.mate_direction_reverse);
+                        ui.add(egui::DragValue::new(&mut self.rim_twist_deg).prefix("Additional twist ").suffix("°").range(-360.0..=360.0));
                         if let Some(occurrence)=self.occurrence {
-                            match ready.review.reference(doc,address).and_then(|r|ready.review.preview_rim_mate(session,&r,occurrence,self.rim_axial_mm*0.001,self.rim_reverse,self.rim_twist_deg.to_radians())){
+                            match ready.review.reference(doc,address).and_then(|r|{
+                                if let Some(edge)=self.mate_direction{
+                                    let direction=ready.review.reference(doc,edge)?;
+                                    ready.review.preview_edge_oriented_mate(session,&r,&direction,occurrence,FaceMateOptions{offset_m:[0.,0.,self.rim_axial_mm*0.001],inward:self.rim_reverse,twist_rad:self.rim_twist_deg.to_radians()},self.mate_direction_reverse)
+                                }else{ready.review.preview_rim_mate(session,&r,occurrence,self.rim_axial_mm*0.001,self.rim_reverse,self.rim_twist_deg.to_radians())}
+                            }){
                                 Ok(preview)=>{
                                     let world=preview.world();let p=world.translation_m.map(|v|v*1000.);
                                     let x=world.transform_vector([1.,0.,0.]);let z=world.transform_vector([0.,0.,1.]);
@@ -727,10 +770,16 @@ impl NativeTopologyWorkbench {
                         }
                     });
                     ui.checkbox(&mut self.mate_inward, "Reverse normal (+Z)");
-                    ui.add(egui::DragValue::new(&mut self.mate_twist_deg).prefix("Twist ").suffix("°").range(-360.0..=360.0).speed(1.0));
+                    draw_mate_edge_selector(ui,&ready.review,doc,address,&mut self.mate_direction,&mut self.mate_direction_reverse);
+                    ui.add(egui::DragValue::new(&mut self.mate_twist_deg).prefix("Additional twist ").suffix("°").range(-360.0..=360.0).speed(1.0));
                     ui.weak("Offsets use original native U/V/normal; twist uses the chosen +Z. Review X as well as Z for sliders.");
                     let options=FaceMateOptions {offset_m:self.mate_offset_mm.map(|v|v*0.001),inward:self.mate_inward,twist_rad:self.mate_twist_deg.to_radians()};
-                    match ready.review.reference(doc,address).and_then(|r|ready.review.preview_face_mate(session,&r,occurrence,options)){
+                    match ready.review.reference(doc,address).and_then(|r|{
+                        if let Some(edge)=self.mate_direction{
+                            let direction=ready.review.reference(doc,edge)?;
+                            ready.review.preview_edge_oriented_mate(session,&r,&direction,occurrence,options,self.mate_direction_reverse)
+                        }else{ready.review.preview_face_mate(session,&r,occurrence,options)}
+                    }){
                         Ok(preview)=>{
                             let world=preview.world();
                             let p=world.translation_m.map(|v|v*1000.);
@@ -1949,7 +1998,19 @@ mod tests {
                         assert_eq!(p.occurrence(),occurrence);
                     }
                     let reference=review.reference(doc,topo_address(0,TopologyKind::Edge,ids[0]).unwrap()).unwrap();
-                    let anchor=review.preview_rim_mate(&session,&reference,occurrence,z-level,true,0.).unwrap();
+                    let dirs=review.mate_edge_directions(session.document(),&reference).unwrap();
+                    assert!(!dirs.is_empty());
+                    let chosen=dirs[0];
+                    let edge_ref=review.reference(session.document(),chosen.address).unwrap();
+                    let anchor=review.preview_edge_oriented_mate(&session,&reference,&edge_ref,occurrence,FaceMateOptions{offset_m:[0.,0.,z-level],inward:true,twist_rad:0.},false).unwrap();
+                    let x=anchor.world().transform_vector([1.,0.,0.]);
+                    assert!((x[0]+chosen.direction_unit[1]).abs()<1e-9 && (x[1]-chosen.direction_unit[0]).abs()<1e-9 && x[2].abs()<1e-9);
+                    let bad=shell.edges.iter().enumerate().find(|(_,e)|e.curve==CurveKind::Line && {
+                        let a=shell.vertices_m[e.vertices[0] as usize];let b=shell.vertices_m[e.vertices[1] as usize];(a[2]-b[2]).abs()>0.001
+                    }).unwrap().0;
+                    let bad=review.reference(session.document(),topo_address(0,TopologyKind::Edge,bad).unwrap()).unwrap();
+                    assert!(review.preview_edge_oriented_mate(&session,&reference,&bad,occurrence,Default::default(),false).is_err());
+                    assert!(review.preview_edge_oriented_mate(&session,&reference,&edge_ref,occurrence,FaceMateOptions{offset_m:[0.001,0.,0.],..Default::default()},false).is_err());
                     assert!((anchor.world().translation_m[2]-(0.02+z)).abs()<1e-9);
                     assert!((anchor.world().transform_vector([0.,0.,1.])[2]+1.).abs()<1e-9);
                     stations.push(previews[0].clone());
@@ -2477,7 +2538,12 @@ mod tests {
             .unwrap();
         // Real desktop callback adds a fixed datum, not a sketch or mate.
         let before_mate=app.session.document().clone();
-        let datum=ready.review.preview_face_mate(&app.session,&reference,component.id,FaceMateOptions{inward:true,twist_rad:std::f64::consts::FRAC_PI_2,..Default::default()}).unwrap();
+        let directions=ready.review.mate_edge_directions(app.session.document(),&reference).unwrap();
+        assert_eq!(directions.len(),4);
+        let direction=ready.review.reference(app.session.document(),directions[0].address).unwrap();
+        let datum=ready.review.preview_edge_oriented_mate(&app.session,&reference,&direction,component.id,FaceMateOptions{inward:true,..Default::default()},false).unwrap();
+        let world_x=placement.transform_vector(directions[0].direction_unit);
+        for i in 0..3{assert!((datum.world().transform_vector([1.,0.,0.])[i]-world_x[i]).abs()<1e-9);}
         let frame=datum.frame().clone();
         app.create_face_mate_datum(datum.clone());
         let mut expected_mate=before_mate.clone();

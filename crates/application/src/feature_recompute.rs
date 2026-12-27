@@ -1453,6 +1453,79 @@ mod tests {
             );
         }
         assert_eq!(mates.document(), &prior);
+        let directions = review
+            .mate_edge_directions(mates.document(), &refs[0])
+            .unwrap();
+        assert_eq!(directions.len(), 4);
+        let edge = directions[0];
+        let edge_ref = review.reference(mates.document(), edge.address).unwrap();
+        let mut edge_options = options;
+        edge_options.twist_rad = 0.;
+        for reverse in [false, true] {
+            let defined = review
+                .preview_edge_oriented_mate(
+                    &mates,
+                    &refs[0],
+                    &edge_ref,
+                    twin.id,
+                    edge_options,
+                    reverse,
+                )
+                .unwrap();
+            let t =
+                crate::sketch_placement::RigidTransform::from_transform(&defined.frame().transform)
+                    .unwrap();
+            for i in 0..3 {
+                assert!((t.translation_m[i] - expected_origin[i]).abs() < 1e-9);
+                let sign = if reverse { -1. } else { 1. };
+                assert!(
+                    (t.transform_vector([1., 0., 0.])[i]
+                        - sign * (edge.end_m[i] - edge.start_m[i]) / edge.length_m)
+                        .abs()
+                        < 1e-9
+                );
+                assert!(
+                    (defined.world().transform_vector([1., 0., 0.])[i]
+                        - world_body.transform_vector(edge.direction_unit.map(|v| v * sign))[i])
+                        .abs()
+                        < 1e-9
+                );
+                assert!((t.transform_vector([0., 0., 1.])[i] + native.normal_unit[i]).abs() < 1e-9);
+            }
+        }
+        let other_edge = (0..review.catalog().shells[0].edges.len())
+            .map(|i| TopologyAddress {
+                shell: 0,
+                kind: TopologyKind::Edge,
+                index: i as u32,
+            })
+            .find(|a| !directions.iter().any(|d| d.address == *a))
+            .unwrap();
+        let other_ref = review.reference(mates.document(), other_edge).unwrap();
+        assert!(matches!(
+            review.preview_edge_oriented_mate(
+                &mates,
+                &refs[0],
+                &other_ref,
+                twin.id,
+                edge_options,
+                false
+            ),
+            Err(NativeTopologyError::InvalidMateDirection)
+        ));
+        assert!(
+            review
+                .preview_edge_oriented_mate(
+                    &mates,
+                    &refs[0],
+                    &refs[2],
+                    twin.id,
+                    edge_options,
+                    false
+                )
+                .is_err()
+        );
+        assert_eq!(mates.document(), &prior);
         assert!(
             review
                 .preview_face_mate(&mates, &refs[0], Uuid::new_v4(), options)
@@ -1525,14 +1598,16 @@ mod tests {
         let mut pair = crate::DocumentSession::new_unsaved(pair_project).unwrap();
         for id in [component.id, twin.id] {
             review
-                .preview_face_mate(
+                .preview_edge_oriented_mate(
                     &pair,
                     &refs[0],
+                    &edge_ref,
                     id,
                     FaceMateOptions {
                         offset_m: [0.02, 0., 0.],
                         ..Default::default()
                     },
+                    false,
                 )
                 .unwrap()
                 .apply(&mut pair)
@@ -1563,6 +1638,77 @@ mod tests {
             .unwrap()
             .is_empty()
         );
+        // A perpendicular straight edge gives a different locked twist
+        // even though the axis line is still compatible. Both are
+        // reviewable, and the fully aligned frame ranks first.
+        let perpendicular = directions
+            .iter()
+            .find(|d| {
+                (0..3)
+                    .map(|i| d.direction_unit[i] * edge.direction_unit[i])
+                    .sum::<f64>()
+                    .abs()
+                    < 1e-9
+            })
+            .unwrap();
+        let perp_ref = review
+            .reference(pair.document(), perpendicular.address)
+            .unwrap();
+        review
+            .preview_edge_oriented_mate(
+                &pair,
+                &refs[0],
+                &perp_ref,
+                twin.id,
+                FaceMateOptions {
+                    offset_m: [0.02, 0., 0.],
+                    ..Default::default()
+                },
+                false,
+            )
+            .unwrap()
+            .apply(&mut pair)
+            .unwrap();
+        let pairs = suggest_mate_frame_pairs(
+            pair.document(),
+            body_id,
+            twin_body_id,
+            JointType::Prismatic,
+            tolerance,
+        )
+        .unwrap();
+        assert_eq!(pairs.len(), 2);
+        assert_eq!(pairs[0].slider_orientation_aligned, Some(true));
+        assert_eq!(pairs[1].slider_orientation_aligned, Some(false));
+        assert!(
+            (pairs[1].slider_orientation_residual_rad.unwrap() - std::f64::consts::FRAC_PI_2).abs()
+                < 1e-8
+        );
+        // Test actual finite slider positioning using the edge-defined pair.
+        let mut driven = pair.document().clone();
+        let joint = mecha_domain::AssemblyJoint::new(
+            "Edge-defined slider",
+            JointType::Prismatic,
+            body_id,
+            twin_body_id,
+            pairs[0].frame_a_id,
+            pairs[0].frame_b_id,
+        );
+        let joint_id = joint.id;
+        driven.joints.push(joint);
+        let motion =
+            crate::assembly_position::preview_assembly_position(&driven, 0, joint_id, 0.004)
+                .unwrap();
+        assert_eq!(motion.changes.len(), 1);
+        for i in 0..3 {
+            assert!(
+                (motion.changes[0].proposed.position_m[i]
+                    - motion.changes[0].original.position_m[i]
+                    - normal[i] * 0.004)
+                    .abs()
+                    < 1e-8
+            );
+        }
         let mut shifted = pair.document().clone();
         let copy = shifted
             .components

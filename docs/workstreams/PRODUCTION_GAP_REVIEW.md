@@ -87,9 +87,10 @@ autocomplete classifier.
    and in-plane twist on the selected rigid occurrence, with a revision-bound
    frame-only Apply. Slider suggestions distinguish axis collinearity from
    full frame orientation. Certified native circular edges now expose the actual
-   center/radius/station and reviewed axial anchor, sign and twist. Remaining:
-   broader curve support, exact cylindrical surfaces, straight-edge directions,
-   associative mates, broader nonlinear positioning, joint
+   center/radius/station and reviewed axial anchor, sign and twist. Native
+   straight edges now define a reviewed in-plane direction without moving
+   the anchor. Remaining: broader curve support, exact cylindrical surfaces,
+   associative mates, reviewed body alignment, broader nonlinear positioning, joint
    limits, nested assemblies, and contact.
 4. **Physical fit + motion release gate:** one non-user-owned synthetic
    board/enclosure and articulated robot fixture exercises import, sketch

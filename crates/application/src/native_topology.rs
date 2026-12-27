@@ -64,6 +64,16 @@ pub struct FaceMateOptions {
     pub twist_rad: f64,
 }
 
+/// Native straight-edge direction, tied to a catalog address.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MateEdgeDirection {
+    pub address: TopologyAddress,
+    pub start_m: [f64; 3],
+    pub end_m: [f64; 3],
+    pub direction_unit: [f64; 3],
+    pub length_m: f64,
+}
+
 /// A fixed body-local datum, not an associative link or a solved mate.
 /// Private receipt fields ensure only a reviewed, current session can apply it.
 #[derive(Clone, Debug)]
@@ -119,10 +129,14 @@ pub enum NativeTopologyError {
     #[error("Select a certified native circular rim edge")]
     NotCircularRim,
     #[error(
+        "Choose a finite straight boundary edge perpendicular to the datum normal/axis, from the same native shell"
+    )]
+    InvalidMateDirection,
+    #[error(
         "Select the single visible occurrence of this result; shared or superseded results are not editable here"
     )]
     AmbiguousOccurrence,
-    #[error("Add a rigid assembly body to this occurrence before creating a face datum")]
+    #[error("Add a rigid assembly body to this occurrence before creating a datum")]
     MissingBody,
     #[error("Face offset must be finite and between 0 and 1000 mm")]
     InvalidOffset,
@@ -329,7 +343,7 @@ impl NativeTopologyReview {
             return Err(NativeTopologyError::NotPlanar);
         };
         let plane = face.planar_frame.ok_or(NativeTopologyError::NotPlanar)?;
-        self.preview_mate_on_plane(session, reference, occurrence, options, plane)
+        self.preview_mate_on_plane(session, reference, occurrence, options, plane, None)
     }
 
     /// Create a fixed axis datum at a certified native rim's center/station.
@@ -359,7 +373,130 @@ impl NativeTopologyReview {
                 twist_rad,
             },
             rim.frame,
+            None,
         )
+    }
+
+    fn mate_datum_plane(
+        &self,
+        document: &ProjectDocument,
+        reference: &NativeTopologyReference,
+    ) -> Result<mecha_geometry::PlaneFrame3, NativeTopologyError> {
+        match self.resolve(document, reference)? {
+            TopologyElement::Face(face) => face.planar_frame.ok_or(NativeTopologyError::NotPlanar),
+            TopologyElement::Edge(edge) => edge
+                .circular_rim
+                .map(|r| r.frame)
+                .ok_or(NativeTopologyError::NotCircularRim),
+            _ => Err(NativeTopologyError::InvalidMateDirection),
+        }
+    }
+
+    fn exact_edge_direction(
+        &self,
+        datum: TopologyAddress,
+        address: TopologyAddress,
+        normal: [f64; 3],
+    ) -> Result<MateEdgeDirection, NativeTopologyError> {
+        use mecha_geometry::topology::{CurveKind, TopologyKind};
+        let invalid = || NativeTopologyError::InvalidMateDirection;
+        if address.kind != TopologyKind::Edge || datum.shell != address.shell || datum == address {
+            return Err(invalid());
+        }
+        if datum.kind == TopologyKind::Face {
+            let Some(TopologyElement::Face(face)) = self.catalog.resolve(datum) else {
+                return Err(invalid());
+            };
+            if !face.wires.iter().flatten().any(|e| e.edge == address.index) {
+                return Err(invalid());
+            }
+        }
+        let Some(TopologyElement::Edge(edge)) = self.catalog.resolve(address) else {
+            return Err(invalid());
+        };
+        if edge.curve != CurveKind::Line {
+            return Err(invalid());
+        }
+        let shell = &self.catalog.shells[address.shell as usize];
+        let start_m = shell.vertices_m[edge.vertices[0] as usize];
+        let end_m = shell.vertices_m[edge.vertices[1] as usize];
+        let delta = std::array::from_fn::<_, 3, _>(|i| end_m[i] - start_m[i]);
+        let length = delta.iter().map(|x| x * x).sum::<f64>().sqrt();
+        if !length.is_finite() || length < 1e-8 {
+            return Err(invalid());
+        }
+        let raw = delta.map(|v| v / length);
+        let dot = (0..3).map(|i| raw[i] * normal[i]).sum::<f64>();
+        // Only remove round-off. An oblique edge is NOT an in-plane direction.
+        if !dot.is_finite() || dot.abs() > 1e-8 {
+            return Err(invalid());
+        }
+        let projected = std::array::from_fn::<_, 3, _>(|i| raw[i] - dot * normal[i]);
+        let norm = projected.iter().map(|v| v * v).sum::<f64>().sqrt();
+        if !norm.is_finite() || norm < 0.9 {
+            return Err(invalid());
+        }
+        Ok(MateEdgeDirection {
+            address,
+            start_m,
+            end_m,
+            direction_unit: projected.map(|v| v / norm),
+            length_m: length,
+        })
+    }
+
+    /// Deterministic, bounded list for the reviewed selector. For a planar
+    /// face, only its native boundary; for a rim, perpendicular line edges
+    /// of the same shell. No data from tessellated curves.
+    pub fn mate_edge_directions(
+        &self,
+        document: &ProjectDocument,
+        datum: &NativeTopologyReference,
+    ) -> Result<Vec<MateEdgeDirection>, NativeTopologyError> {
+        let plane = self.mate_datum_plane(document, datum)?;
+        let shell = &self.catalog.shells[datum.address.shell as usize];
+        Ok((0..shell.edges.len())
+            .filter_map(|i| {
+                self.exact_edge_direction(
+                    datum.address,
+                    TopologyAddress {
+                        shell: datum.address.shell,
+                        kind: mecha_geometry::topology::TopologyKind::Edge,
+                        index: i as u32,
+                    },
+                    plane.normal_unit,
+                )
+                .ok()
+            })
+            .take(128)
+            .collect())
+    }
+
+    /// Preserve the original datum anchor/offset basis, replacing only the
+    /// in-plane orientation. Both references are checked against this exact
+    /// result; the direction edge never selects another occurrence.
+    pub fn preview_edge_oriented_mate(
+        &self,
+        session: &crate::DocumentSession,
+        datum: &NativeTopologyReference,
+        direction: &NativeTopologyReference,
+        occurrence: Uuid,
+        options: FaceMateOptions,
+        reverse_edge: bool,
+    ) -> Result<FaceMatePreview, NativeTopologyError> {
+        let plane = self.mate_datum_plane(session.document(), datum)?;
+        self.resolve(session.document(), direction)?;
+        let edge =
+            self.exact_edge_direction(datum.address, direction.address, plane.normal_unit)?;
+        if datum.address.kind == mecha_geometry::topology::TopologyKind::Edge
+            && options.offset_m[..2] != [0., 0.]
+        {
+            return Err(NativeTopologyError::InvalidMateOptions);
+        }
+        let x = edge
+            .direction_unit
+            .map(|v| if reverse_edge { -v } else { v });
+        self.preview_mate_on_plane(session, datum, occurrence, options, plane, Some(x))
     }
 
     fn preview_mate_on_plane(
@@ -369,6 +506,7 @@ impl NativeTopologyReview {
         occurrence: Uuid,
         options: FaceMateOptions,
         mut plane: mecha_geometry::PlaneFrame3,
+        edge_x: Option<[f64; 3]>,
     ) -> Result<FaceMatePreview, NativeTopologyError> {
         use crate::sketch_placement::{RigidTransform, resolve_rigid_component_transform};
         use mecha_domain::{ReferenceFrame, Transform};
@@ -407,6 +545,15 @@ impl NativeTopologyReview {
         for i in 0..3 {
             plane.origin_m[i] +=
                 u * plane.x_axis_unit[i] + v * plane.y_axis_unit[i] + n * plane.normal_unit[i];
+        }
+        if let Some(x) = edge_x {
+            let z = plane.normal_unit;
+            plane.x_axis_unit = x;
+            plane.y_axis_unit = [
+                z[1] * x[2] - z[2] * x[1],
+                z[2] * x[0] - z[0] * x[2],
+                z[0] * x[1] - z[1] * x[0],
+            ];
         }
         if options.inward {
             plane.y_axis_unit = plane.y_axis_unit.map(|v| -v);
