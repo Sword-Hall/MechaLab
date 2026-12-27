@@ -82,9 +82,13 @@ autocomplete classifier.
    fixed/hinge/slider joints, with independent analytic four-bar closure
    verification, revision-bound apply and atomic undo. The same local review
    now paints persistent, occurrence-bound viewport state labels, with
-   explicit stale-analysis handling and body selection. Remaining gaps:
-   CAD face/axis-derived mates, broader
-   nonlinear positioning, joint limits, nested assemblies, and contact.
+   explicit stale-analysis handling and body selection. Exact
+   planar native face datums now preview explicit offsets, normal
+   and in-plane twist on the selected rigid occurrence, with a revision-bound
+   frame-only Apply. Slider suggestions distinguish axis collinearity from
+   full frame orientation. Remaining: analytic round axes, edge-derived
+   directions, associative mates, broader nonlinear positioning, joint
+   limits, nested assemblies, and contact.
 4. **Physical fit + motion release gate:** one non-user-owned synthetic
    board/enclosure and articulated robot fixture exercises import, sketch
    edit, recompute, assembly, verified geometry, simulation, sensor

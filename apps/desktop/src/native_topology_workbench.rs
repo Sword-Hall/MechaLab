@@ -7,7 +7,7 @@ use mecha_application::{
     geometry::topology::{
         CurveKind, TopologyAddress, TopologyCatalog, TopologyElement, TopologyKind,
     },
-    native_topology::{BlindCircleEditRow, NativeTopologyReview},
+    native_topology::{BlindCircleEditRow, FaceMateOptions, FaceMatePreview, NativeTopologyReview},
 };
 use mecha_domain::{ExtrudeFeatureState, ProjectDocument};
 use mecha_project::AssetObject;
@@ -349,6 +349,7 @@ fn topo_address(shell: u32, kind: TopologyKind, index: usize) -> Result<Topology
 }
 
 pub(crate) enum NativeTopologyAction {
+    MateDatum(FaceMatePreview),
     Sketch {
         revision: u64,
         frame: mecha_domain::ReferenceFrame,
@@ -385,6 +386,9 @@ pub(crate) struct NativeTopologyWorkbench {
     pick_notice: Option<String>,
     datum_inward: bool,
     datum_offset_mm: f64,
+    mate_offset_mm: [f64; 3],
+    mate_inward: bool,
+    mate_twist_deg: f64,
     hole_center_mm: [f64; 2],
     hole_diameter_mm: f64,
     blind_depth_mm: f64,
@@ -502,6 +506,9 @@ impl NativeTopologyWorkbench {
         self.pick_notice = None;
         self.datum_inward = false;
         self.datum_offset_mm = 0.0;
+        self.mate_offset_mm = [0.; 3];
+        self.mate_inward = false;
+        self.mate_twist_deg = 0.;
         self.hole_center_mm = [10.0, 10.0];
         self.hole_diameter_mm = 4.0;
         self.blind_depth_mm = 2.0;
@@ -568,7 +575,7 @@ impl NativeTopologyWorkbench {
         }
         let mut draft = None;
         let mut open = self.open;
-        egui::Window::new("Native topology").open(&mut open).default_width(360.).show(ctx, |ui| {
+        egui::Window::new("Native topology").open(&mut open).default_width(400.).vscroll(true).show(ctx, |ui| {
             ui.weak("Inspect the native result. Purple highlights are X-ray outlines, sampled for curved edges; not measurements or depth-occluded picking.");
             if self.pending.is_some() { ui.spinner(); ui.label("Inspecting native B-rep…"); }
             if let Some(error) = &self.error { ui.colored_label(egui::Color32::YELLOW, error); }
@@ -676,6 +683,34 @@ impl NativeTopologyWorkbench {
                 });
             }
             if address.kind == TopologyKind::Face {
+                ui.separator();
+                ui.strong("Assembly mating datum");
+                ui.weak("Exact planar backing plane, fixed to this occurrence. Not an automatic face center or associative attachment. No body or joint is created and no part moves.");
+                if let Some(occurrence) = self.occurrence {
+                    ui.horizontal_wrapped(|ui| {
+                        for (i, label) in ["U ", "V ", "Normal "].into_iter().enumerate() {
+                            ui.add(egui::DragValue::new(&mut self.mate_offset_mm[i]).prefix(label).suffix(" mm").range(-1000.0..=1000.0).speed(0.1));
+                        }
+                    });
+                    ui.checkbox(&mut self.mate_inward, "Reverse normal (+Z)");
+                    ui.add(egui::DragValue::new(&mut self.mate_twist_deg).prefix("Twist ").suffix("°").range(-360.0..=360.0).speed(1.0));
+                    ui.weak("Offsets use original native U/V/normal; twist uses the chosen +Z. Review X as well as Z for sliders.");
+                    let options=FaceMateOptions {offset_m:self.mate_offset_mm.map(|v|v*0.001),inward:self.mate_inward,twist_rad:self.mate_twist_deg.to_radians()};
+                    match ready.review.reference(doc,address).and_then(|r|ready.review.preview_face_mate(session,&r,occurrence,options)){
+                        Ok(preview)=>{
+                            let world=preview.world();
+                            let p=world.translation_m.map(|v|v*1000.);
+                            let x=world.transform_vector([1.,0.,0.]);
+                            let z=world.transform_vector([0.,0.,1.]);
+                            ui.label(format!("World origin [{:.3}, {:.3}, {:.3}] mm",p[0],p[1],p[2]));
+                            ui.label(format!("World +X [{:.4}, {:.4}, {:.4}] · +Z [{:.4}, {:.4}, {:.4}]",x[0],x[1],x[2],z[0],z[1],z[2]));
+                            if ui.add_enabled(!locked,egui::Button::new("Create reviewed fixed mating datum")).clicked(){
+                                draft=Some(NativeTopologyAction::MateDatum(preview));
+                            }
+                        }
+                        Err(e)=>{ui.weak(e.to_string());}
+                    }
+                } else {ui.weak("Choose the exact occurrence first.");}
                 ui.separator();
                 ui.strong("Sketch on face");
                 ui.weak("Fixed datum follows the component only. For a positive extrusion end cap on a fixed source plane, choose inward normal and an outside offset of at least 0.01 mm to enable thickness following.");
@@ -2361,6 +2396,22 @@ mod tests {
             .review
             .reference(app.session.document(), address)
             .unwrap();
+        // Real desktop callback adds a fixed datum, not a sketch or mate.
+        let before_mate=app.session.document().clone();
+        let datum=ready.review.preview_face_mate(&app.session,&reference,component.id,FaceMateOptions{inward:true,twist_rad:std::f64::consts::FRAC_PI_2,..Default::default()}).unwrap();
+        let frame=datum.frame().clone();
+        app.create_face_mate_datum(datum.clone());
+        let mut expected_mate=before_mate.clone();
+        expected_mate.reference_frames.push(frame.clone());
+        assert_eq!(app.session.document(),&expected_mate);
+        assert!(app.show_assembly_workbench);
+        assert_eq!(app.assembly_frame_body_id,Some(frame.body_id));
+        assert_eq!(app.selected_component,Some(component.id));
+        app.create_face_mate_datum(datum);
+        assert_eq!(app.session.document(),&expected_mate);
+        app.session.undo(app.session.revision()).unwrap();
+        assert_eq!(app.session.document(),&before_mate);
+        app.show_assembly_workbench=false;
         // Shared occurrence cannot be interpreted as a one-copy change.
         let mut shared = app.session.document().clone();
         let mut twin = component.clone();

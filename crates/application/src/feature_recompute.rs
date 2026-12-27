@@ -1407,8 +1407,216 @@ mod tests {
                 Err(NativeTopologyError::AmbiguousOccurrence)
             ));
         }
+        // Unlike a feature/sketch edit, a fixed reference frame on one
+        // explicitly selected occurrence does not modify the shared definition.
+        use crate::native_topology::FaceMateOptions;
+        let twin_body = mecha_domain::AssemblyBody::new("Twin", twin.id, false);
+        let twin_body_id = twin_body.id;
+        authored.bodies.push(twin_body);
+        let tilt = 0.35_f64;
+        authored
+            .components
+            .iter_mut()
+            .find(|c| c.id == twin.id)
+            .unwrap()
+            .transform
+            .rotation_xyzw = [tilt.sin(), 0., 0., tilt.cos()];
+        let mut mates = crate::DocumentSession::new_unsaved(authored.clone()).unwrap();
+        let options = FaceMateOptions {
+            offset_m: [0.002, -0.003, 0.004],
+            inward: true,
+            twist_rad: std::f64::consts::FRAC_PI_2,
+        };
+        let prior = mates.document().clone();
+        let draft = review
+            .preview_face_mate(&mates, &refs[0], twin.id, options)
+            .unwrap();
+        let expected_origin = std::array::from_fn::<_, 3, _>(|i| {
+            native.origin_m[i] + 0.002 * native.x_axis_unit[i] - 0.003 * native.y_axis_unit[i]
+                + 0.004 * native.normal_unit[i]
+        });
+        let local =
+            crate::sketch_placement::RigidTransform::from_transform(&draft.frame().transform)
+                .unwrap();
+        assert_eq!(draft.frame().body_id, twin_body_id);
+        assert_eq!(draft.occurrence(), twin.id);
+        let world_body =
+            crate::sketch_placement::resolve_rigid_component_transform(&prior, twin.id).unwrap();
+        for i in 0..3 {
+            assert!((local.translation_m[i] - expected_origin[i]).abs() < 1e-9);
+            assert!((local.transform_vector([1., 0., 0.])[i] + native.y_axis_unit[i]).abs() < 1e-9);
+            assert!((local.transform_vector([0., 0., 1.])[i] + native.normal_unit[i]).abs() < 1e-9);
+            assert!(
+                (draft.world().translation_m[i] - world_body.transform_point(expected_origin)[i])
+                    .abs()
+                    < 1e-9
+            );
+        }
+        assert_eq!(mates.document(), &prior);
+        assert!(
+            review
+                .preview_face_mate(&mates, &refs[0], Uuid::new_v4(), options)
+                .is_err()
+        );
+        assert!(
+            review
+                .preview_face_mate(&mates, &refs[1], twin.id, options)
+                .is_err()
+        );
+        assert!(
+            review
+                .preview_face_mate(
+                    &mates,
+                    &refs[0],
+                    twin.id,
+                    FaceMateOptions {
+                        twist_rad: f64::NAN,
+                        ..options
+                    }
+                )
+                .is_err()
+        );
+        assert!(
+            review
+                .preview_face_mate(
+                    &mates,
+                    &refs[0],
+                    twin.id,
+                    FaceMateOptions {
+                        offset_m: [2., 0., 0.],
+                        ..options
+                    }
+                )
+                .is_err()
+        );
+        let source_draft = review
+            .preview_face_mate(&mates, &refs[0], component.id, FaceMateOptions::default())
+            .unwrap();
+        assert_eq!(source_draft.frame().body_id, body_id);
+        let mut missing_body = prior.clone();
+        missing_body.bodies.retain(|b| b.id != twin_body_id);
+        let missing = crate::DocumentSession::new_unsaved(missing_body).unwrap();
+        assert!(matches!(
+            review.preview_face_mate(&missing, &refs[0], twin.id, options),
+            Err(NativeTopologyError::MissingBody)
+        ));
+        // A native face pair can be geometrically coaxial with axial travel,
+        // without claiming that the two solid plates physically fit.
+        let mut pair_project = prior.clone();
+        let base = pair_project
+            .components
+            .iter()
+            .find(|c| c.id == component.id)
+            .unwrap()
+            .transform
+            .clone();
+        let world_base = crate::sketch_placement::RigidTransform::from_transform(&base).unwrap();
+        let normal = world_base.transform_vector(native.normal_unit);
+        let lateral = world_base.transform_vector(native.x_axis_unit);
+        let copy = pair_project
+            .components
+            .iter_mut()
+            .find(|c| c.id == twin.id)
+            .unwrap();
+        copy.transform = base;
+        for i in 0..3 {
+            copy.transform.position_m[i] += normal[i] * 0.004;
+        }
+        let mut pair = crate::DocumentSession::new_unsaved(pair_project).unwrap();
+        for id in [component.id, twin.id] {
+            review
+                .preview_face_mate(
+                    &pair,
+                    &refs[0],
+                    id,
+                    FaceMateOptions {
+                        offset_m: [0.02, 0., 0.],
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+                .apply(&mut pair)
+                .unwrap();
+        }
+        use crate::assembly_constraint_review::suggest_mate_frame_pairs;
+        use mecha_domain::JointType;
+        let tolerance = mecha_kinematics::MatingFrameTolerance::new(0.00001, 1e-6);
+        let candidates = suggest_mate_frame_pairs(
+            pair.document(),
+            body_id,
+            twin_body_id,
+            JointType::Prismatic,
+            tolerance,
+        )
+        .unwrap();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].slider_orientation_aligned, Some(true));
+        assert!((candidates[0].axial_offset_m.unwrap() - 0.004).abs() < 1e-9);
+        assert!(
+            suggest_mate_frame_pairs(
+                pair.document(),
+                body_id,
+                twin_body_id,
+                JointType::Revolute,
+                tolerance
+            )
+            .unwrap()
+            .is_empty()
+        );
+        let mut shifted = pair.document().clone();
+        let copy = shifted
+            .components
+            .iter_mut()
+            .find(|c| c.id == twin.id)
+            .unwrap();
+        for i in 0..3 {
+            copy.transform.position_m[i] += 0.00025 * lateral[i];
+        }
+        assert!(
+            suggest_mate_frame_pairs(
+                &shifted,
+                body_id,
+                twin_body_id,
+                JointType::Prismatic,
+                tolerance
+            )
+            .unwrap()
+            .is_empty()
+        );
+        assert!(
+            suggest_mate_frame_pairs(
+                &shifted,
+                body_id,
+                twin_body_id,
+                JointType::Cylindrical,
+                tolerance
+            )
+            .unwrap()
+            .is_empty()
+        );
+        let mut other_session = crate::DocumentSession::new_unsaved(prior.clone()).unwrap();
+        assert!(draft.clone().apply(&mut other_session).is_err());
+        let frame = draft.frame().clone();
+        draft.clone().apply(&mut mates).unwrap();
+        let mut expected = prior.clone();
+        expected.reference_frames.push(frame.clone());
+        assert_eq!(mates.document(), &expected);
+        assert!(source_draft.apply(&mut mates).is_err());
+        mates.undo(mates.revision()).unwrap();
+        assert_eq!(mates.document(), &prior);
+        assert!(draft.apply(&mut mates).is_err());
+        mates.redo(mates.revision()).unwrap();
+        assert_eq!(mates.document(), &expected);
         let dir = std::env::temp_dir().join(format!("mecha-topology-{}", Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
+        let mate_path = dir.join("mate.json");
+        mecha_project::save_project_with_assets(&mate_path, mates.document(), &objects).unwrap();
+        let reopened_mate = mecha_project::load_project(&mate_path).unwrap();
+        assert_eq!(reopened_mate.reference_frames.last(), Some(&frame));
+        let mut stale = reopened_mate.clone();
+        stale.extrude_features[0].state = ExtrudeFeatureState::Stale;
+        // The saved datum is fixed; an old native reference cannot make another.
+        assert!(review.resolve(&stale, &refs[0]).is_err());
         let path = dir.join("topology.json");
         mecha_project::save_project_with_assets(&path, session.document(), &objects).unwrap();
         let reopened = mecha_project::load_project(&path).unwrap();

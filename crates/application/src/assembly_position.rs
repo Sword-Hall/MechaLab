@@ -16,7 +16,7 @@ const MAX_JOINTS: usize = 16;
 const MAX_STEPS: usize = 120;
 const MAX_ITERATIONS: usize = 480;
 const RESIDUAL: f64 = 1e-10;
-const PROOF_TOL: MatingFrameTolerance = MatingFrameTolerance {
+pub(crate) const PROOF_TOL: MatingFrameTolerance = MatingFrameTolerance {
     translation_m: 1e-7,
     angle_rad: 1e-6,
 };
@@ -319,6 +319,16 @@ pub fn preview_assembly_position(
         )?;
         let wa = initial[a] * fa;
         let wb = initial[b] * fb;
+        // The geometric mate check accepts a shared axis line. The finite
+        // solver's prismatic residual also locks the relative frame rotation.
+        // Do not silently untwist an authored slider during positioning.
+        if j.kind == JointType::Prismatic
+            && wa.rotation.angle_to(&wb.rotation) > PROOF_TOL.angle_rad
+        {
+            return Err(U(
+                "slider frames share an axis but their full orientations differ; review the frame normal and twist",
+            ));
+        }
         length = length
             .max(fa.translation.vector.norm())
             .max(fb.translation.vector.norm())

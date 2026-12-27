@@ -2846,6 +2846,26 @@ impl MechaLabApp {
     }
 
     #[cfg(feature = "truck-kernel")]
+    fn create_face_mate_datum(&mut self, preview: mecha_application::native_topology::FaceMatePreview) {
+        if self.busy || self.pending_reconciliation.is_some() || self.pending_feature_recompute.is_some() {
+            self.status = "Document busy; review the face datum again.".into();
+            return;
+        }
+        let (occurrence,body,frame)=(preview.occurrence(),preview.frame().body_id,preview.frame().id);
+        match preview.apply(&mut self.session) {
+            Ok(_) => {
+                self.selected_component=Some(occurrence);
+                self.assembly_frame_body_id=Some(body);
+                if self.assembly_joint_body_a==Some(body) {self.assembly_joint_frame_a=Some(frame);}
+                else if self.assembly_joint_body_b==Some(body) {self.assembly_joint_frame_b=Some(frame);}
+                self.show_assembly_workbench=true;
+                self.status="Fixed face mating datum added. Review the joint separately; no component moved.".into();
+            }
+            Err(e)=>self.status=format!("Could not create mating datum: {e}"),
+        }
+    }
+
+    #[cfg(feature = "truck-kernel")]
     fn create_fixed_face_sketch(&mut self, revision: u64, frame: ReferenceFrame, sketch: Sketch) {
         if self.busy || self.pending_reconciliation.is_some() {
             self.status = "Document is busy; inspect again before creating a datum.".into();
@@ -4622,6 +4642,11 @@ impl MechaLabApp {
                                         ui.label(format!("{} ↔ {} · {:.4} mm",pair.frame_a_name,pair.frame_b_name,pair.translation_residual_m*1000.));
                                         if let Some(angle)=pair.angular_residual_rad{ui.weak(format!("{:.3}°",angle.to_degrees()));}
                                         if let Some(offset)=pair.axial_offset_m{ui.weak(format!("Axial {:.3} mm",offset*1000.));}
+                                        if let Some(angle)=pair.slider_orientation_residual_rad{
+                                            if pair.slider_orientation_aligned==Some(false){
+                                                ui.colored_label(Color32::YELLOW,format!("Axis aligned only: full rotation {:.3}°; review normal/twist before finite positioning",angle.to_degrees()));
+                                            }else{ui.weak("Slider full orientation aligned (other position checks still required)");}
+                                        }
                                         if ui.small_button("Use frames").clicked(){self.assembly_joint_frame_a=Some(pair.frame_a_id);self.assembly_joint_frame_b=Some(pair.frame_b_id);}
                                     });
                                 }
@@ -6238,6 +6263,7 @@ impl eframe::App for MechaLabApp {
         #[cfg(feature = "truck-kernel")]
         if let Some(action) = self.native_topology.draw(&ctx, &self.session, document_locked || self.pending_feature_recompute.is_some()) {
             match action {
+                native_topology_workbench::NativeTopologyAction::MateDatum(preview)=>self.create_face_mate_datum(preview),
                 native_topology_workbench::NativeTopologyAction::Sketch{revision,frame,sketch}=>self.create_fixed_face_sketch(revision,frame,sketch),
                 native_topology_workbench::NativeTopologyAction::ThroughHole{revision,sketch,feature}=>self.apply_through_hole_profile_edit(revision,sketch,feature),
                 native_topology_workbench::NativeTopologyAction::BlindHole{revision,frame,sketch,feature}=>self.apply_blind_circle_feature_edit(revision,frame,sketch,feature),

@@ -55,6 +55,55 @@ pub struct BlindCircleEditRow {
     pub depth_m: f64,
 }
 
+/// Explicit offsets in the native face's unflipped U/V/normal basis.
+/// Twist is around the chosen signed normal and does not move the origin.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FaceMateOptions {
+    pub offset_m: [f64; 3],
+    pub inward: bool,
+    pub twist_rad: f64,
+}
+
+/// A fixed body-local datum, not an associative link or a solved mate.
+/// Private receipt fields ensure only a reviewed, current session can apply it.
+#[derive(Clone, Debug)]
+pub struct FaceMatePreview {
+    session_id: Uuid,
+    revision: u64,
+    occurrence: Uuid,
+    frame: mecha_domain::ReferenceFrame,
+    world: crate::sketch_placement::RigidTransform,
+}
+
+impl FaceMatePreview {
+    pub fn occurrence(&self) -> Uuid {
+        self.occurrence
+    }
+
+    pub fn frame(&self) -> &mecha_domain::ReferenceFrame {
+        &self.frame
+    }
+
+    pub fn world(&self) -> crate::sketch_placement::RigidTransform {
+        self.world
+    }
+
+    pub fn apply(
+        self,
+        session: &mut crate::DocumentSession,
+    ) -> Result<crate::CommandReceipt, String> {
+        if session.session_id() != self.session_id || session.revision() != self.revision {
+            return Err("Face mating datum is stale; inspect and review again.".into());
+        }
+        session
+            .execute(
+                crate::DocumentCommand::AddReferenceFrame { frame: self.frame },
+                self.revision,
+            )
+            .map_err(|error| error.to_string())
+    }
+}
+
 #[derive(Debug, Error, PartialEq)]
 pub enum NativeTopologyError {
     #[error("feature has no current, provenance-matched native B-rep result")]
@@ -75,6 +124,8 @@ pub enum NativeTopologyError {
     MissingBody,
     #[error("Face offset must be finite and between 0 and 1000 mm")]
     InvalidOffset,
+    #[error("Mating offsets must be finite within ±1000 mm and twist within ±360 degrees")]
+    InvalidMateOptions,
     #[error(
         "Follow cap requires a unique positive New Solid end cap on a fixed source plane and outside offset at least 0.01 mm"
     )]
@@ -259,6 +310,88 @@ impl NativeTopologyReview {
         Ok(NativeTopologyReference {
             identity: self.identity.clone(),
             address,
+        })
+    }
+
+    /// Preview an exact native planar backing-plane datum for an explicitly
+    /// identified occurrence. Shared geometry is safe here: the only eventual
+    /// edit is an independent reference frame on the selected body.
+    pub fn preview_face_mate(
+        &self,
+        session: &crate::DocumentSession,
+        reference: &NativeTopologyReference,
+        occurrence: Uuid,
+        options: FaceMateOptions,
+    ) -> Result<FaceMatePreview, NativeTopologyError> {
+        use crate::sketch_placement::{RigidTransform, resolve_rigid_component_transform};
+        use mecha_domain::{ReferenceFrame, Transform};
+        let document = session.document();
+        let TopologyElement::Face(face) = self.resolve(document, reference)? else {
+            return Err(NativeTopologyError::NotPlanar);
+        };
+        let mut plane = face.planar_frame.ok_or(NativeTopologyError::NotPlanar)?;
+        if options
+            .offset_m
+            .iter()
+            .any(|x| !x.is_finite() || x.abs() > 1.0)
+            || !options.twist_rad.is_finite()
+            || options.twist_rad.abs() > std::f64::consts::TAU
+        {
+            return Err(NativeTopologyError::InvalidMateOptions);
+        }
+        let mut copies = document.components.iter().filter(|c| c.id == occurrence);
+        if copies
+            .next()
+            .is_none_or(|c| c.geometry_asset_id != Some(self.identity.asset_id))
+            || copies.next().is_some()
+            || document
+                .generated_geometry_provenance
+                .iter()
+                .any(|p| p.upstream_geometry_asset_id == Some(self.identity.asset_id))
+        {
+            return Err(NativeTopologyError::AmbiguousOccurrence);
+        }
+        let mut bodies = document
+            .bodies
+            .iter()
+            .filter(|b| b.component_id == occurrence);
+        let body = bodies.next().ok_or(NativeTopologyError::MissingBody)?;
+        if bodies.next().is_some() {
+            return Err(NativeTopologyError::MissingBody);
+        }
+        let world_body = resolve_rigid_component_transform(document, occurrence)?;
+        let [u, v, n] = options.offset_m;
+        for i in 0..3 {
+            plane.origin_m[i] +=
+                u * plane.x_axis_unit[i] + v * plane.y_axis_unit[i] + n * plane.normal_unit[i];
+        }
+        if options.inward {
+            plane.y_axis_unit = plane.y_axis_unit.map(|v| -v);
+            plane.normal_unit = plane.normal_unit.map(|v| -v);
+        }
+        let (sin, cos) = options.twist_rad.sin_cos();
+        let (x, y) = (plane.x_axis_unit, plane.y_axis_unit);
+        plane.x_axis_unit = std::array::from_fn(|i| cos * x[i] + sin * y[i]);
+        plane.y_axis_unit = std::array::from_fn(|i| -sin * x[i] + cos * y[i]);
+        let local = RigidTransform::from_plane(plane)?;
+        let frame = ReferenceFrame::new(
+            format!(
+                "Fixed mate datum S{} F{}",
+                reference.address.shell, reference.address.index
+            ),
+            body.id,
+            Transform {
+                position_m: local.translation_m,
+                rotation_xyzw: local.rotation_xyzw,
+                scale: [1.; 3],
+            },
+        );
+        Ok(FaceMatePreview {
+            session_id: session.session_id(),
+            revision: session.revision(),
+            occurrence,
+            frame,
+            world: world_body.compose(local),
         })
     }
 

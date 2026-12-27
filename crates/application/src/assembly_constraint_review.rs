@@ -390,6 +390,10 @@ pub struct MateFrameCandidate {
     pub translation_residual_m: f64,
     pub angular_residual_rad: Option<f64>,
     pub axial_offset_m: Option<f64>,
+    /// Full frame rotation for a slider. Axis-line compatibility alone
+    /// cannot certify the initial orientation required by finite positioning.
+    pub slider_orientation_residual_rad: Option<f64>,
+    pub slider_orientation_aligned: Option<bool>,
 }
 
 /// Rank only fresh compatible authored frame pairs. This never creates
@@ -454,6 +458,18 @@ pub fn suggest_mate_frame_pairs(
             )
             .map_err(crate::kinematics::ProjectKinematicsError::from)?;
             if r.is_compatible() {
+                let slider_orientation_residual_rad = if kind == JointKind::Prismatic {
+                    validate_mating_frames(
+                        JointKind::Fixed,
+                        MatingFramePose::new(pa.translation_m, pa.rotation_xyzw),
+                        MatingFramePose::new(pb.translation_m, pb.rotation_xyzw),
+                        tolerance,
+                    )
+                    .map_err(crate::kinematics::ProjectKinematicsError::from)?
+                    .orientation_residual_rad
+                } else {
+                    None
+                };
                 candidates.push(MateFrameCandidate {
                     frame_a_id: fa.id,
                     frame_b_id: fb.id,
@@ -462,6 +478,9 @@ pub fn suggest_mate_frame_pairs(
                     translation_residual_m: r.translation_residual_m,
                     angular_residual_rad: r.orientation_residual_rad.or(r.axis_residual_rad),
                     axial_offset_m: r.translation_along_axis_m,
+                    slider_orientation_residual_rad,
+                    slider_orientation_aligned: slider_orientation_residual_rad
+                        .map(|angle| angle <= crate::assembly_position::PROOF_TOL.angle_rad),
                 });
             }
         }
@@ -471,8 +490,9 @@ pub fn suggest_mate_frame_pairs(
             + c.angular_residual_rad.unwrap_or(0.) / tolerance.angle_rad.max(1e-12)
     };
     candidates.sort_by(|a, b| {
-        score(a)
-            .total_cmp(&score(b))
+        (a.slider_orientation_aligned == Some(false))
+            .cmp(&(b.slider_orientation_aligned == Some(false)))
+            .then_with(|| score(a).total_cmp(&score(b)))
             .then_with(|| a.frame_a_id.cmp(&b.frame_a_id))
             .then_with(|| a.frame_b_id.cmp(&b.frame_b_id))
     });
@@ -612,6 +632,58 @@ mod tests {
         let result = suggest_mate_frame_pairs(&p, a, b, JointType::Revolute, tolerance).unwrap();
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].frame_b_id, nid);
+    }
+
+    #[test]
+    fn slider_suggestions_distinguish_axis_line_from_locked_orientation() {
+        for (q, expected, full_angle) in [
+            (identity(), true, 0.),
+            (
+                [
+                    0.,
+                    0.,
+                    std::f64::consts::FRAC_1_SQRT_2,
+                    std::f64::consts::FRAC_1_SQRT_2,
+                ],
+                false,
+                std::f64::consts::FRAC_PI_2,
+            ),
+            ([1., 0., 0., 0.], false, std::f64::consts::PI),
+        ] {
+            let mut p = ProjectDocument::new("Slider orientation");
+            let a = add_body(&mut p, "Ground", true, [0.; 3]);
+            let b = add_body(&mut p, "Slider", false, [0.; 3]);
+            let anchor = [0.02, 0., 0.];
+            let j = add_joint(&mut p, a, b, JointType::Prismatic, anchor, anchor, q);
+            let joint = p.joints.remove(0);
+            let before = p.clone();
+            let pairs = suggest_mate_frame_pairs(&p, a, b, JointType::Prismatic, tol()).unwrap();
+            assert_eq!(pairs.len(), 1);
+            assert_eq!(pairs[0].slider_orientation_aligned, Some(expected));
+            assert!((pairs[0].slider_orientation_residual_rad.unwrap() - full_angle).abs() < 1e-6);
+            let cylindrical =
+                suggest_mate_frame_pairs(&p, a, b, JointType::Cylindrical, tol()).unwrap();
+            assert_eq!(cylindrical.len(), 1);
+            assert_eq!(cylindrical[0].slider_orientation_aligned, None);
+            assert_eq!(p, before);
+            p.joints.push(joint);
+            let before = p.clone();
+            let result = crate::assembly_position::preview_assembly_position(&p, 0, j, 0.004);
+            if expected {
+                let preview = result.unwrap();
+                assert_eq!(preview.changes.len(), 1);
+                assert!((preview.changes[0].proposed.position_m[2] - 0.004).abs() < 1e-8);
+                assert_eq!(preview.changes[0].proposed.rotation_xyzw, identity());
+            } else {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("full orientations differ")
+                );
+            }
+            assert_eq!(p, before);
+        }
     }
 
     #[test]
