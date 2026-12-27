@@ -80,8 +80,10 @@ autocomplete classifier.
    form without modifying geometry. Bounded finite position preview now
    follows an initially compatible grounded one-DOF island of unlimited
    fixed/hinge/slider joints, with independent analytic four-bar closure
-   verification, revision-bound apply and atomic undo. Remaining gaps:
-   persistent viewport state overlay, CAD face/axis-derived mates, broader
+   verification, revision-bound apply and atomic undo. The same local review
+   now paints persistent, occurrence-bound viewport state labels, with
+   explicit stale-analysis handling and body selection. Remaining gaps:
+   CAD face/axis-derived mates, broader
    nonlinear positioning, joint limits, nested assemblies, and contact.
 4. **Physical fit + motion release gate:** one non-user-owned synthetic
    board/enclosure and articulated robot fixture exercises import, sketch

@@ -1107,6 +1107,8 @@ pub struct ViewportScratch {
     pub(crate) native_topology_pick_event: Option<crate::native_topology_workbench::PickEvent>,
     pub pattern_warning_ids: std::collections::HashSet<Uuid>,
     pub fit_warning_pair: Option<[Uuid;2]>,
+    /// Reviewed body-origin labels supplied by the app for its current revision.
+    pub(crate) assembly_constraint_marks: Vec<crate::assembly_constraint_overlay::Mark>,
     /// Monotonic token used to reject late geometry-worker preview results.
     #[cfg(test)]
     transient_preview_generation: u64,
@@ -2444,6 +2446,10 @@ fn draw_internal(
             gpu,
         );
         draw_empty_viewport(&painter, rect, project.components.len(), missing_meshes);
+        if !native_pick_active && !scratch.sketch_radial_menu_enabled {
+            draw_assembly_origin_only(&painter,rect,camera,basis,&scratch.assembly_constraint_marks,
+                &scratch.world_transform_cache,*selected_component);
+        }
         draw_sketch_radial_menu(ui, scratch);
         draw_viewport_performance_overlay(&painter, rect, camera, gpu);
         return;
@@ -3012,6 +3018,13 @@ fn draw_internal(
             },
             gpu,
         );
+        if !native_pick_active && !scratch.sketch_radial_menu_enabled {
+            draw_assembly_constraint_marks(&painter,rect,&scratch.assembly_constraint_marks,
+                &scratch.world_transform_cache,*selected_component,|world|{
+                    let v=project_camera_point(world,basis);
+                    project_screen(egui::pos2(v[0] as f32,v[1] as f32))
+                });
+        }
         draw_sketch_radial_menu(ui, scratch);
         draw_viewport_performance_overlay(&painter, rect, camera, gpu);
         return;
@@ -3524,6 +3537,16 @@ fn draw_internal(
         }
     }
 
+    // Common 2D annotation pass for CPU and GPU. These are deliberately
+    // X-ray body-origin labels, not surface/visibility or collision marks.
+    if !native_pick_active && !scratch.sketch_radial_menu_enabled {
+        draw_assembly_constraint_marks(&painter,rect,&scratch.assembly_constraint_marks,
+            &scratch.world_transform_cache,*selected_component,|world|{
+                let v=project_camera_point(world,basis);
+                project_screen(egui::pos2(v[0] as f32,v[1] as f32))
+            });
+    }
+
     if let Some(pair)=scratch.fit_warning_pair {
         let warning_painter=painter.with_clip_rect(rect);
         let mut drawn=0;
@@ -3620,6 +3643,111 @@ fn draw_internal(
         Color32::from_gray(145),
     );
     draw_sketch_radial_menu(ui, scratch);
+}
+
+/// Project reviewed origins even before meshes are available. This fallback
+/// only fits the marker scene when no display geometry defines camera bounds.
+fn draw_assembly_origin_only(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    camera: &ViewportCamera,
+    basis: CameraBasis,
+    marks: &[crate::assembly_constraint_overlay::Mark],
+    transforms: &ComponentWorldTransformCache,
+    selected: Option<Uuid>,
+) {
+    let mut min=[f64::INFINITY;2];
+    let mut max=[f64::NEG_INFINITY;2];
+    for mark in marks {
+        if let Some(t)=transforms.get(&mark.component_id) {
+            let v=project_camera_point(t.origin,basis);
+            for axis in 0..2 {
+                min[axis]=min[axis].min(v[axis]); max[axis]=max[axis].max(v[axis]);
+            }
+        }
+    }
+    if !min.iter().chain(&max).all(|x|x.is_finite()) {return;}
+    let center=[(min[0]+max[0])*0.5,(min[1]+max[1])*0.5];
+    let extent=(max[0]-min[0]).max(max[1]-min[1]).max(0.01);
+    let scale=rect.width().min(rect.height())*0.84/extent as f32*camera.zoom as f32;
+    let screen_center=rect.center()+Vec2::new(camera.pan[0],camera.pan[1]);
+    draw_assembly_constraint_marks(painter,rect,marks,transforms,selected,|world|{
+        let v=project_camera_point(world,basis);
+        egui::pos2(screen_center.x+(v[0]-center[0]) as f32*scale,
+            screen_center.y-(v[1]-center[1]) as f32*scale)
+    });
+}
+
+/// Collision-free *label layout*, not a mechanical collision check. The dot
+/// stays at the exact authored body origin. Badges have leaders and never
+/// move the geometry. Offscreen/overlapping labels remain in the body menu.
+fn draw_assembly_constraint_marks(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    marks: &[crate::assembly_constraint_overlay::Mark],
+    transforms: &ComponentWorldTransformCache,
+    selected: Option<Uuid>,
+    project: impl Fn([f64;3])->egui::Pos2,
+) {
+    if marks.is_empty(){return;}
+    let painter=painter.with_clip_rect(rect);
+    let area=egui::Rect::from_min_max(rect.left_top()+Vec2::new(8.,46.),rect.right_bottom()-Vec2::new(8.,24.));
+    let mut ordered:Vec<_>=marks.iter().collect();
+    ordered.sort_by_key(|m|(selected!=Some(m.component_id),m.priority(),m.body_id));
+    let mut occupied:Vec<egui::Rect>=Vec::new();
+    let mut anchors=Vec::new();
+    for m in ordered {
+        let Some(t)=transforms.get(&m.component_id) else {continue;};
+        let anchor=project(t.origin);
+        if !anchor.x.is_finite() || !anchor.y.is_finite() || !rect.shrink(6.).contains(anchor){continue;}
+        anchors.push((m,anchor));
+    }
+    // Reserve all visible origin dots, including those with hidden labels.
+    for (_,anchor) in &anchors {
+        occupied.push(egui::Rect::from_center_size(*anchor,Vec2::splat(12.)));
+    }
+    let mut labels=0;
+    for (m,anchor) in &anchors {
+        let color=m.color();
+        let mut name:String=m.name.chars().take(24).collect();
+        if m.name.chars().count()>24 {name.push('…');}
+        let text=format!("{name} · {}",m.status());
+        let galley=painter.layout_no_wrap(text,FontId::proportional(11.5),color);
+        let size=galley.size()+Vec2::new(12.,6.);
+        let dx=12.;
+        let dy=12.;
+        let candidates=[
+            *anchor+Vec2::new(dx,-size.y-dy),
+            *anchor+Vec2::new(dx,dy),
+            *anchor+Vec2::new(-size.x-dx,-size.y-dy),
+            *anchor+Vec2::new(-size.x-dx,dy),
+            *anchor+Vec2::new(-size.x*0.5,-size.y-26.),
+            *anchor+Vec2::new(-size.x*0.5,26.),
+            *anchor+Vec2::new(dx,-size.y-32.),
+            *anchor+Vec2::new(dx,32.),
+        ];
+        let Some(badge)=candidates.into_iter().map(|pos|egui::Rect::from_min_size(pos,size))
+            .find(|r|area.contains_rect(*r)&&!occupied.iter().any(|o|o.intersects(r.expand(3.)))) else {continue;};
+        occupied.push(badge);
+        // Lead to the nearest point on the badge boundary.
+        let end=egui::pos2(anchor.x.clamp(badge.left(),badge.right()),anchor.y.clamp(badge.top(),badge.bottom()));
+        painter.line_segment([*anchor,end],Stroke::new(1.,color));
+        painter.rect_filled(badge,egui::CornerRadius::same(4),Color32::from_gray(28));
+        painter.rect_stroke(badge,egui::CornerRadius::same(4),Stroke::new(1.,color),egui::StrokeKind::Inside);
+        painter.galley(badge.min+Vec2::new(6.,3.),galley,color);
+        labels+=1;
+    }
+    // Paint dots after leaders, in reverse priority so a coincident lower
+    // priority origin cannot hide a selected or violated marker.
+    for (mark,anchor) in anchors.iter().rev() {
+        painter.circle_filled(*anchor,4.,mark.color());
+        if selected==Some(mark.component_id) {
+            painter.circle_stroke(*anchor,8.,Stroke::new(2.,Color32::WHITE));
+        }
+    }
+    painter.text(rect.left_top()+Vec2::new(12.,28.),Align2::LEFT_TOP,
+        format!("Assembly states (X-ray origins) · {labels}/{} labels · select body from menu",marks.len()),
+        FontId::proportional(11.),Color32::from_gray(190));
 }
 
 fn draw_sketch_radial_menu(ui: &mut egui::Ui, scratch: &mut ViewportScratch) {
@@ -5269,6 +5397,79 @@ mod tests {
 
     use super::*;
     use crate::geometry_snap::SnapFeatureKind;
+
+    #[test]
+    fn assembly_constraint_overlay_draws_shared_occurrences_with_and_without_meshes() {
+        use crate::assembly_constraint_overlay::{self as states, Overlay};
+        use mecha_application::DocumentSession;
+        use mecha_kinematics::MatingFrameTolerance;
+
+        let (mut doc,expected)=states::tests::fixture();
+        // A transformed parent must not displace the marker away from the
+        // actual occurrence. Keep its world position unchanged.
+        let mut parent=mecha_domain::Component::placeholder("Nested parent");
+        parent.kind=mecha_domain::ComponentKind::Assembly;
+        parent.transform.position_m=[0.04,0.02,0.];
+        doc.components[1].parent_component_id=Some(parent.id);
+        doc.components[1].transform.position_m[0]-=0.04;
+        doc.components[1].transform.position_m[1]-=0.02;
+        doc.components.push(parent);
+        let colors=[states::GROUNDED,states::LOCKED,states::MOBILE,states::FREE,states::VIOLATED];
+        for with_mesh in [false,true] {
+            let mut p=doc.clone();
+            let mut cache=HashMap::new();
+            if with_mesh {
+                // One definition, six independently placed and constrained
+                // occurrences. Mark identity must not key off asset ID.
+                let asset=GeometryAsset{
+                    id:Uuid::new_v4(),name:"Triangle".into(),source_file_name:"triangle.obj".into(),
+                    source_format:mecha_domain::GeometryFormat::Obj,source_sha256:"a".repeat(64),
+                    source_byte_length:1,mesh_sha256:"b".repeat(64),mesh_byte_length:72,
+                    brep_sha256:None,brep_byte_length:None,brep_kernel_id:None,brep_format:None,brep_kernel_version:None,
+                    vertex_count:3,index_count:3,source_unit:mecha_domain::LengthUnit::Meter,
+                    source_up_axis:mecha_domain::UpAxis::Z,importer:"test".into(),importer_version:"1".into(),
+                    warnings:vec![],face_appearances:vec![],cylindrical_features:vec![],
+                };
+                let triangles=vec![ViewportTriangle{points:[[-0.005,-0.005,0.],[0.01,-0.005,0.],[0.,0.01,0.]],base_color:Color32::GRAY}];
+                let bvh=TriangleBvh::build(&triangles);
+                cache.insert(asset.id,ViewportMesh{source_sha256:asset.mesh_sha256.clone(),
+                    face_appearance_sha256:String::new(),triangles,bvh,source_triangle_count:1,
+                    display_lod_stride:1,local_bounds_min:[-0.005,-0.005,0.],local_bounds_max:[0.01,0.01,0.]});
+                for c in p.components.iter_mut().take(expected.len()){
+                    c.kind=mecha_domain::ComponentKind::Part;
+                    c.geometry_asset_id=Some(asset.id);
+                }
+                p.geometry_assets.push(asset);
+            }
+            let s=DocumentSession::new_clean(p.clone()).unwrap();
+            let tol=MatingFrameTolerance::new(1e-7,1e-6);
+            let mut overlay=Overlay::default();overlay.analyze(&s,tol);
+            let mut scratch=ViewportScratch::default();
+            scratch.assembly_constraint_marks.extend_from_slice(overlay.marks(&s,tol));
+            assert_eq!(scratch.assembly_constraint_marks.len(),expected.len());
+            let mut camera=ViewportCamera::default();camera.set_preset(CameraPreset::Top);
+            let mut selected=Some(expected[1].0);
+            let ctx=egui::Context::default();
+            let mut output=ctx.run_ui(egui::RawInput{screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1200.,800.))),
+                events:vec![egui::Event::PointerMoved(egui::pos2(-20.,-20.))],..Default::default()},|ui| {
+                egui::CentralPanel::default().show(ui,|ui| {
+                    draw_with_scratch(ui,&p,&cache,&mut camera,&mut selected,&mut scratch);
+                });
+            });
+            output.textures_delta.clear();
+            let dots:Vec<_>=output.shapes.iter().filter_map(|shape|match &shape.shape{
+                egui::Shape::Circle(c) if c.radius==4. && colors.contains(&c.fill)=>Some((c.center,c.fill)),
+                _=>None,
+            }).collect();
+            assert_eq!(dots.len(),expected.len(),"with mesh {with_mesh}");
+            for color in colors {assert!(dots.iter().any(|d|d.1==color),"missing {color:?}");}
+            assert_eq!(dots.iter().filter(|d|d.1==states::VIOLATED).count(),2);
+            assert_eq!(scratch.world_transform_cache.get(&expected[1].0).unwrap().origin,[0.02,0.,0.]);
+            assert_eq!(with_mesh,scratch.smoke_submitted_scene_mesh(false));
+            assert_eq!(selected,Some(expected[1].0));
+            assert_eq!(s.document(),&p);
+        }
+    }
 
     #[test]
     fn exact_top_camera_basis_is_orthonormal_and_preserves_xy() {

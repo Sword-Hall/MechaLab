@@ -3,6 +3,7 @@ mod coworker_feedback;
 mod coworker_parameters;
 mod coworker_typed_command;
 mod sketch_constraint_review;
+mod assembly_constraint_overlay;
 mod coworker_workflow;
 mod coworker_review;
 mod coworker_fit;
@@ -382,6 +383,7 @@ struct MechaLabApp {
     /// Read-only profile result, bound to the sketch ID and document revision.
     sketch_profile_analysis: Option<(Uuid, u64, SketchProfileAnalysis)>,
     show_assembly_workbench: bool,
+    assembly_constraint_overlay: assembly_constraint_overlay::Overlay,
     assembly_component_id: Option<Uuid>,
     assembly_frame_body_id: Option<Uuid>,
     assembly_frame_name: String,
@@ -562,6 +564,7 @@ impl Default for MechaLabApp {
             pending_sketch_solve_preview: None,
             sketch_profile_analysis: None,
             show_assembly_workbench: false,
+            assembly_constraint_overlay: Default::default(),
             assembly_component_id: None,
             assembly_frame_body_id: None,
             assembly_frame_name: "Mating frame".to_owned(),
@@ -4702,15 +4705,14 @@ impl MechaLabApp {
                 ui.separator();
                 ui.heading("Local spatial constraint review");
                 ui.weak("Geometry-aware infinitesimal DOF at the saved pose. Unlike nominal counts, this detects dependent joint equations and includes floating rigid-body motion. Limits, drives and contacts are not included.");
-                let review_key = egui::Id::unique(("assembly-spatial-rank", self.session.session_id(),current_revision,
-                    mating_tolerance.translation_m.to_bits(),mating_tolerance.angle_rad.to_bits()));
-                type RankReview = Result<mecha_application::assembly_constraint_review::AssemblyConstraintReview,String>;
-                let mut review:Option<RankReview>=ui.data_mut(|data|data.get_temp(review_key));
                 if ui.add_enabled(!bodies.is_empty()&&!self.busy,egui::Button::new("Analyze current spatial constraints")).clicked(){
-                    review=Some(mecha_application::assembly_constraint_review::review_assembly_constraints(&document,mating_tolerance).map_err(|e|e.to_string()));
-                    ui.data_mut(|data|data.insert_temp(review_key,review.clone().unwrap()));
+                    self.assembly_constraint_overlay.analyze(&self.session, mating_tolerance);
+                    ui.ctx().request_repaint();
                 }
-                if let Some(review)=review {
+                if ui.checkbox(&mut self.assembly_constraint_overlay.visible, "Show body states in viewport").changed() {
+                    ui.ctx().request_repaint();
+                }
+                if let Some(review)=self.assembly_constraint_overlay.report(&self.session,mating_tolerance) {
                     use mecha_application::assembly_constraint_review::AssemblyBodyConstraintState as S;
                     match review {
                         Ok(report)=>{
@@ -4733,12 +4735,12 @@ impl MechaLabApp {
                                     for body in &group.bodies{
                                         ui.horizontal_wrapped(|ui|{
                                             let (label,color)=match body.state{
-                                                S::Grounded=>("GROUNDED",Color32::LIGHT_GREEN),
-                                                S::Locked=>("LOCKED",Color32::LIGHT_GREEN),
-                                                S::Free=>("FREE",Color32::LIGHT_BLUE),
-                                                S::Mobile=>("MOBILE",Color32::YELLOW),
-                                                S::Violated=>("VIOLATED",Color32::LIGHT_RED),
-                                                S::NumericallyUncertain=>("UNCERTAIN",Color32::YELLOW),
+                                                S::Grounded=>("GROUNDED",assembly_constraint_overlay::GROUNDED),
+                                                S::Locked=>("LOCKED",assembly_constraint_overlay::LOCKED),
+                                                S::Free=>("FREE",assembly_constraint_overlay::FREE),
+                                                S::Mobile=>("MOBILE",assembly_constraint_overlay::MOBILE),
+                                                S::Violated=>("VIOLATED",assembly_constraint_overlay::VIOLATED),
+                                                S::NumericallyUncertain=>("UNCERTAIN",assembly_constraint_overlay::UNCERTAIN),
                                             };
                                             ui.colored_label(color,label);
                                             ui.label(&body.name);
@@ -5502,6 +5504,48 @@ impl MechaLabApp {
     }
 
     fn draw_viewport(&mut self, ui: &mut egui::Ui) {
+        let tolerance=MatingFrameTolerance::new(
+            self.assembly_frame_translation_tolerance_mm*0.001,
+            self.assembly_frame_angle_tolerance_deg.to_radians());
+        ui.horizontal_wrapped(|ui| {
+            if ui.add_enabled(!self.session.document().bodies.is_empty() && !self.busy,
+                egui::Button::new("Analyze assembly states")).clicked() {
+                self.assembly_constraint_overlay.analyze(&self.session,tolerance);
+            }
+            ui.checkbox(&mut self.assembly_constraint_overlay.visible,"Body states");
+            if self.assembly_constraint_overlay.visible {
+                if self.session.document().bodies.is_empty() {
+                    ui.weak("No rigid bodies");
+                } else if self.assembly_constraint_overlay.is_stale(&self.session,tolerance) {
+                    ui.colored_label(Color32::YELLOW,"Assembly changed · analyze again");
+                } else if let Some(Err(error))=self.assembly_constraint_overlay.report(&self.session,tolerance) {
+                    ui.colored_label(Color32::LIGHT_RED,error);
+                } else if self.assembly_constraint_overlay.report(&self.session,tolerance).is_none() {
+                    ui.weak("Analyze to display states");
+                }
+                let marks=self.assembly_constraint_overlay.marks(&self.session,tolerance);
+                if !marks.is_empty() {
+                    ui.weak(format!("{} body origins · local DOF only",marks.len()));
+                    if self.show_sketch_workbench { ui.weak("Scene marks hidden while sketching"); }
+                    ui.menu_button("Select body by state",|ui| {
+                        for mark in marks {
+                            let label=format!("{} · {} · {}",mark.name,mark.status(),&mark.body_id.to_string()[..8]);
+                            if ui.selectable_label(self.selected_component==Some(mark.component_id),egui::RichText::new(label).color(mark.color())).clicked() {
+                                self.selected_component=Some(mark.component_id);
+                                // Do not let an older asynchronous mesh-pick result override the explicit choice.
+                                if let Some(gpu)=&self.viewport_gpu { gpu.begin_pick_request(); }
+                                ui.close();
+                            }
+                        }
+                    });
+                }
+            }
+        });
+        self.viewport_scratch.assembly_constraint_marks.clear();
+        if !self.show_sketch_workbench {
+            self.viewport_scratch.assembly_constraint_marks.extend_from_slice(self.assembly_constraint_overlay.marks(&self.session,tolerance));
+        }
+
         self.viewport_camera.sketch_editing =
             self.show_sketch_workbench && self.sketch_viewport_tool == SketchViewportTool::Select;
         if self.show_sketch_workbench
@@ -7074,6 +7118,39 @@ mod feature_worker_desktop_tests {
 mod coworker_desktop_tests{
     use super::*;
     use coworker_completion::Command;
+    #[test]
+    fn assembly_constraint_overlay_app_clears_stale_and_sketch_marks() {
+        let (doc,expected)=assembly_constraint_overlay::tests::fixture();
+        let mut app=MechaLabApp::default();
+        app.session=DocumentSession::new_clean(doc.clone()).unwrap();
+        let tol=MatingFrameTolerance::new(app.assembly_frame_translation_tolerance_mm*0.001,
+            app.assembly_frame_angle_tolerance_deg.to_radians());
+        app.assembly_constraint_overlay.analyze(&app.session,tol);
+        let ctx=egui::Context::default();
+        let draw=|app:&mut MechaLabApp|{
+            let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1200.,800.))),
+                ..Default::default()},|ui| {
+                egui::CentralPanel::default().show(ui,|ui|app.draw_viewport(ui));
+            });
+            out.textures_delta.clear();
+        };
+        draw(&mut app);
+        assert_eq!(app.viewport_scratch.assembly_constraint_marks.len(),expected.len());
+        app.show_sketch_workbench=true;
+        draw(&mut app);assert!(app.viewport_scratch.assembly_constraint_marks.is_empty());
+        app.show_sketch_workbench=false;
+        draw(&mut app);assert_eq!(app.viewport_scratch.assembly_constraint_marks.len(),expected.len());
+        let mut transform=doc.components[1].transform.clone();transform.position_m[0]+=0.002;
+        app.session.execute(DocumentCommand::SetComponentTransform{component_id:doc.components[1].id,transform},app.session.revision()).unwrap();
+        draw(&mut app);assert!(app.viewport_scratch.assembly_constraint_marks.is_empty());
+        app.assembly_constraint_overlay.analyze(&app.session,tol);
+        draw(&mut app);assert_eq!(app.viewport_scratch.assembly_constraint_marks.len(),expected.len());
+        app.assembly_constraint_overlay.visible=false;
+        draw(&mut app);assert!(app.viewport_scratch.assembly_constraint_marks.is_empty());
+        app.session.undo(app.session.revision()).unwrap();
+        assert_eq!(app.session.document(),&doc);
+    }
+
     #[test]
     #[ignore = "requires saved CAD fixture"]
     fn fit_review_runs_three_existing_checks_on_saved_fixture_without_mutating() {
