@@ -394,6 +394,8 @@ struct MechaLabApp {
     assembly_joint_frame_a: Option<Uuid>,
     assembly_joint_frame_b: Option<Uuid>,
     assembly_joint_type: JointType,
+    new_joint_moving_body: Option<Uuid>,
+    pending_new_joint_alignment: Option<mecha_application::pre_joint_alignment::NewJointAlignmentPreview>,
     assembly_mode: KinematicMode,
     assembly_frame_translation_tolerance_mm: f64,
     assembly_frame_angle_tolerance_deg: f64,
@@ -575,6 +577,8 @@ impl Default for MechaLabApp {
             assembly_joint_frame_a: None,
             assembly_joint_frame_b: None,
             assembly_joint_type: JointType::Revolute,
+            new_joint_moving_body: None,
+            pending_new_joint_alignment: None,
             assembly_mode: KinematicMode::Spatial,
             assembly_frame_translation_tolerance_mm: 0.1,
             assembly_frame_angle_tolerance_deg: 1.0,
@@ -4387,6 +4391,22 @@ impl MechaLabApp {
         }
     }
 
+    fn apply_pre_joint_alignment(&mut self, p:mecha_application::pre_joint_alignment::NewJointAlignmentPreview) {
+        let locked=self.busy || self.pending_reconciliation.is_some();
+        #[cfg(feature="truck-kernel")]
+        let locked=locked || self.pending_feature_recompute.is_some();
+        let tolerance=MatingFrameTolerance::new(self.assembly_frame_translation_tolerance_mm*0.001,self.assembly_frame_angle_tolerance_deg.to_radians());
+        if locked || p.correction.tolerance!=tolerance{
+            self.status="Document busy or alignment tolerance changed; preview again.".into();
+        }else{
+            match mecha_application::pre_joint_alignment::apply_new_joint_alignment(&mut self.session,&p){
+                Ok(receipt)=>{self.selected_component=Some(p.correction.moving_component_id);self.status=format!("Aligned and created joint in revision {}. One Undo restores both.",receipt.revision);}
+                Err(e)=>self.status=format!("Joint not created: {e}"),
+            }
+        }
+        self.pending_new_joint_alignment=None;
+    }
+
     fn draw_assembly_workbench(&mut self, ctx: &egui::Context) {
         if !self.show_assembly_workbench {
             return;
@@ -4397,6 +4417,12 @@ impl MechaLabApp {
             self.assembly_frame_translation_tolerance_mm * 0.001,
             self.assembly_frame_angle_tolerance_deg.to_radians(),
         );
+        let alignment_locked=self.busy || self.pending_reconciliation.is_some();
+        #[cfg(feature="truck-kernel")]
+        let alignment_locked=alignment_locked || self.pending_feature_recompute.is_some();
+        if self.pending_new_joint_alignment.as_ref().is_some_and(|p|!p.current(&self.session)||p.correction.tolerance!=mating_tolerance){
+            self.pending_new_joint_alignment=None;
+        }
         let mut stale_preview_cleared = false;
         if self
             .pending_mating_correction
@@ -4425,6 +4451,9 @@ impl MechaLabApp {
         let mut create_frame = None;
         let mut delete_frame = None;
         let mut create_joint = None;
+        let mut preview_new_joint_request = None;
+        let mut apply_new_joint_request = None;
+        let mut discard_new_joint_preview=false;
         let mut delete_joint = None;
         let mut preview_correction_request = None;
         let mut apply_position_request = None;
@@ -4658,20 +4687,72 @@ impl MechaLabApp {
                         ui.label("Joint name");
                         ui.text_edit_singleline(&mut self.assembly_joint_name);
                     });
-                    if let (Some(body_a_id), Some(body_b_id), Some(frame_a_id), Some(frame_b_id)) =
-                        (body_a, body_b, frame_a, frame_b)
-                        && body_a_id != body_b_id
-                        && ui.button("Create joint").clicked()
-                    {
-                        create_joint = Some((
-                            self.assembly_joint_name.clone(),
-                            self.assembly_joint_type,
-                            body_a_id,
-                            body_b_id,
-                            frame_a_id,
-                            frame_b_id,
-                        ));
-                    }
+                    // Use the live form selections after combo-box edits,
+                    // never a stale frame captured before the widget changed.
+                    let form=self.assembly_joint_body_a.zip(self.assembly_joint_body_b).zip(self.assembly_joint_frame_a.zip(self.assembly_joint_frame_b))
+                        .filter(|((a,b),(fa,fb))|a!=b && frames.iter().any(|f|f.id==*fa && f.body_id==*a) && frames.iter().any(|f|f.id==*fb && f.body_id==*b));
+                    if let Some(((body_a_id,body_b_id),(frame_a_id,frame_b_id)))=form{
+                        if ui.add_enabled(!alignment_locked,egui::Button::new("Create joint at current pose")).clicked(){
+                            create_joint=Some((self.assembly_joint_name.clone(),self.assembly_joint_type,body_a_id,body_b_id,frame_a_id,frame_b_id));
+                        }
+                        ui.separator();
+                        ui.strong("Align before creating a joint");
+                        ui.weak("Choose one ungrounded root leaf to move. Other bodies stay fixed. This checks joint geometry, not collision or insertion clearance.");
+                        let eligible:Vec<_>=bodies.iter().filter(|b|[body_a_id,body_b_id].contains(&b.id) && !b.grounded &&
+                            components.iter().any(|c|c.id==b.component_id && c.parent_component_id.is_none()
+                                && !components.iter().any(|child|child.parent_component_id==Some(c.id)))).collect();
+                        if self.new_joint_moving_body.is_some_and(|id|!eligible.iter().any(|b|b.id==id)){self.new_joint_moving_body=None;}
+                        egui::ComboBox::from_label("Moving occurrence").selected_text(eligible.iter().find(|b|Some(b.id)==self.new_joint_moving_body).map(|b|b.name.as_str()).unwrap_or("Choose moving endpoint"))
+                            .show_ui(ui,|ui|{
+                                ui.selectable_value(&mut self.new_joint_moving_body,None,"Choose moving endpoint");
+                                for b in &eligible{
+                                    let name=components.iter().find(|c|c.id==b.component_id).map(|c|c.name.as_str()).unwrap_or("Missing component");
+                                    ui.selectable_value(&mut self.new_joint_moving_body,Some(b.id),format!("{} · {} ({})",b.name,name,&b.component_id.to_string()[..8]));
+                                }
+                            });
+                        if self.pending_new_joint_alignment.as_ref().is_some_and(|p|
+                            p.joint.name!=self.assembly_joint_name.trim() || p.joint.kind!=self.assembly_joint_type ||
+                            p.joint.body_a_id!=body_a_id || p.joint.body_b_id!=body_b_id || p.joint.frame_a_id!=frame_a_id || p.joint.frame_b_id!=frame_b_id ||
+                            Some(p.correction.moving_body_id)!=self.new_joint_moving_body) {
+                            self.pending_new_joint_alignment=None;
+                        }
+                        if let Some(moving)=self.new_joint_moving_body {
+                            if ui.add_enabled(!alignment_locked && !self.assembly_joint_name.trim().is_empty(),egui::Button::new("Preview alignment (no joint yet)")).clicked(){
+                                let joint=mecha_domain::AssemblyJoint::new(self.assembly_joint_name.trim(),self.assembly_joint_type,body_a_id,body_b_id,frame_a_id,frame_b_id);
+                                preview_new_joint_request=Some((joint,moving,current_revision,mating_tolerance));
+                                self.pending_new_joint_alignment=None;
+                            }
+                        }
+                        if let Some(p)=self.pending_new_joint_alignment.as_ref(){
+                            let c=&p.correction;
+                            ui.group(|ui|{
+                                let name=components.iter().find(|c0|c0.id==c.moving_component_id).map(|c|c.name.as_str()).unwrap_or("Unknown");
+                                ui.strong(format!("Preview {} · move {}",p.joint.name,name));
+                                for (i,label) in ["A","B"].iter().enumerate(){
+                                    let a=p.original_anchors_m[i].map(|v|v*1000.);let b=p.proposed_anchors_m[i].map(|v|v*1000.);
+                                    ui.label(format!("Anchor {label} [{:.3}, {:.3}, {:.3}] → [{:.3}, {:.3}, {:.3}] mm",a[0],a[1],a[2],b[0],b[1],b[2]));
+                                }
+                                let a=c.original_component_transform.position_m.map(|v|v*1000.);
+                                let b=c.proposed_component_transform.position_m.map(|v|v*1000.);
+                                ui.label(format!("Component origin [{:.3}, {:.3}, {:.3}] → [{:.3}, {:.3}, {:.3}] mm",a[0],a[1],a[2],b[0],b[1],b[2]));
+                                let qa=c.original_component_transform.rotation_xyzw;let qb=c.proposed_component_transform.rotation_xyzw;
+                                let angle=2.*qa.iter().zip(qb).map(|(a,b)|a*b).sum::<f64>().abs().clamp(0.,1.).acos();
+                                ui.label(format!("Rotation change {:.3}° · proposed quaternion [{:.4}, {:.4}, {:.4}, {:.4}]",angle.to_degrees(),qb[0],qb[1],qb[2],qb[3]));
+                                for impact in &c.affected_joint_impacts{
+                                    let color=if p.blockers.iter().any(|b|b.joint_id==impact.joint_id){Color32::LIGHT_RED}else{Color32::LIGHT_GREEN};
+                                    ui.colored_label(color,format!("{} · residual {:.4} → {:.4} mm",impact.joint_name,impact.original_report.translation_residual_m*1000.,impact.proposed_report.translation_residual_m*1000.));
+                                    if let (Some(before),Some(after))=(impact.original_report.orientation_residual_rad.or(impact.original_report.axis_residual_rad),impact.proposed_report.orientation_residual_rad.or(impact.proposed_report.axis_residual_rad)){
+                                        ui.small(format!("Angular residual {:.4}° → {:.4}°",before.to_degrees(),after.to_degrees()));
+                                    }
+                                }
+                                for block in &p.blockers{ui.colored_label(Color32::LIGHT_RED,format!("{}: {}",block.name,block.reason));}
+                                ui.weak("Preview only. No joint or pose has changed. Apply commits both together; no swept path, contact or load check.");
+                                if ui.add_enabled(!alignment_locked && p.can_apply(),egui::Button::new("Align and create joint (one undo)")).clicked(){apply_new_joint_request=Some(p.clone());}
+                                if ui.button("Discard alignment preview").clicked(){discard_new_joint_preview=true;}
+                            });
+                            if discard_new_joint_preview {self.pending_new_joint_alignment=None;}
+                        }
+                    } else {self.pending_new_joint_alignment=None;}
                 }
 
                 for joint in &joints {
@@ -5149,6 +5230,18 @@ impl MechaLabApp {
                 Ok(_) => self.status = "Assembly joint removed.".to_owned(),
                 Err(error) => self.status = format!("Could not remove joint: {error}"),
             }
+        }
+
+        if !alignment_locked && !discard_new_joint_preview {
+            if let Some((joint,moving,revision,tolerance))=preview_new_joint_request{
+                if self.session.revision()==revision && tolerance==MatingFrameTolerance::new(self.assembly_frame_translation_tolerance_mm*0.001,self.assembly_frame_angle_tolerance_deg.to_radians()){
+                    match mecha_application::pre_joint_alignment::preview_new_joint_alignment(&self.session,joint,moving,tolerance){
+                        Ok(p)=>{self.status=if p.can_apply(){"Alignment preview ready; review before applying.".into()}else{"Alignment blocked; review connected-joint effects.".into()};self.pending_new_joint_alignment=Some(p);}
+                        Err(e)=>{self.status=format!("Could not preview new joint: {e}");self.pending_new_joint_alignment=None;}
+                    }
+                }
+            }
+            if let Some(p)=apply_new_joint_request{self.apply_pre_joint_alignment(p);}
         }
 
         if dismiss_correction_preview {
@@ -7144,6 +7237,45 @@ mod feature_worker_desktop_tests {
 mod coworker_desktop_tests{
     use super::*;
     use coworker_completion::Command;
+    #[test]
+    fn pre_joint_alignment_review_and_apply_are_revision_bound_in_desktop() {
+        use mecha_domain::{AssemblyBody,AssemblyJoint,Component,ProjectDocument,ReferenceFrame};
+        let mut doc=ProjectDocument::new("Reviewed alignment");
+        let fixed=Component::placeholder("Fixed");let mut moving=Component::placeholder("Moving");
+        moving.transform.rotation_xyzw=[0.,0.,std::f64::consts::FRAC_1_SQRT_2,std::f64::consts::FRAC_1_SQRT_2];
+        let component_id=moving.id;
+        let a=AssemblyBody::new("A",fixed.id,true);let b=AssemblyBody::new("B",moving.id,false);
+        let fa=ReferenceFrame::new("A",a.id,Transform::identity());
+        let fb=ReferenceFrame::new("B",b.id,Transform{position_m:[0.01,0.,0.],..Transform::identity()});
+        let joint=AssemblyJoint::new("Mate",JointType::Fixed,a.id,b.id,fa.id,fb.id);
+        doc.components.extend([fixed,moving]);doc.bodies.extend([a,b]);doc.reference_frames.extend([fa,fb]);
+        let mut app=MechaLabApp::default();app.session=DocumentSession::new_clean(doc.clone()).unwrap();
+        app.show_assembly_workbench=true;
+        app.assembly_joint_name=joint.name.clone();app.assembly_joint_type=joint.kind;
+        app.assembly_joint_body_a=Some(joint.body_a_id);app.assembly_joint_body_b=Some(joint.body_b_id);
+        app.assembly_joint_frame_a=Some(joint.frame_a_id);app.assembly_joint_frame_b=Some(joint.frame_b_id);
+        app.new_joint_moving_body=Some(joint.body_b_id);
+        let tolerance=MatingFrameTolerance::new(app.assembly_frame_translation_tolerance_mm*0.001,app.assembly_frame_angle_tolerance_deg.to_radians());
+        let preview=mecha_application::pre_joint_alignment::preview_new_joint_alignment(&app.session,joint.clone(),joint.body_b_id,tolerance).unwrap();
+        app.pending_new_joint_alignment=Some(preview.clone());
+        let ctx=egui::Context::default();
+        let draw=|app:&mut MechaLabApp|{
+            let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1200.,1000.))),..Default::default()},|_| app.draw_assembly_workbench(&ctx));
+            out.textures_delta.clear();
+        };
+        draw(&mut app);
+        assert!(app.pending_new_joint_alignment.is_some());assert_eq!(app.session.document(),&doc);
+        app.assembly_joint_name="Changed".into();draw(&mut app);
+        assert!(app.pending_new_joint_alignment.is_none());assert_eq!(app.session.document(),&doc);
+        app.assembly_joint_name=joint.name.clone();
+        app.pending_new_joint_alignment=Some(preview.clone());app.apply_pre_joint_alignment(preview.clone());
+        assert_eq!(app.session.document().joints,vec![joint]);assert_eq!(app.selected_component,Some(component_id));
+        assert!((app.session.document().components[1].transform.position_m[0]+0.01).abs()<1e-9);
+        assert!(app.pending_new_joint_alignment.is_none());
+        app.session.undo(app.session.revision()).unwrap();assert_eq!(app.session.document(),&doc);
+        app.apply_pre_joint_alignment(preview);assert_eq!(app.session.document(),&doc);
+    }
+
     #[test]
     fn assembly_constraint_overlay_app_clears_stale_and_sketch_marks() {
         let (doc,expected)=assembly_constraint_overlay::tests::fixture();

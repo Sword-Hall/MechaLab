@@ -90,8 +90,10 @@ autocomplete classifier.
    center/radius/station and reviewed axial anchor, sign and twist. Native
    straight edges now define a reviewed in-plane direction without moving
    the anchor. Remaining: broader curve support, exact cylindrical surfaces,
-   associative mates, reviewed body alignment, broader nonlinear positioning, joint
-   limits, nested assemblies, and contact.
+   associative mates, broader nonlinear positioning, joint limits, nested
+   assemblies, and contact. A reviewed pre-joint alignment of one independent
+   moving root leaf now previews and commits both the transform and joint
+   atomically, refusing incompatible connected mates and implicit CAD edits.
 4. **Physical fit + motion release gate:** one non-user-owned synthetic
    board/enclosure and articulated robot fixture exercises import, sketch
    edit, recompute, assembly, verified geometry, simulation, sensor

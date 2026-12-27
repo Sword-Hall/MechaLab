@@ -31,6 +31,7 @@ pub mod inert_visual_glb;
 pub mod kinematics;
 pub mod assembly_constraint_review;
 pub mod assembly_position;
+pub mod pre_joint_alignment;
 pub mod mechasim_replay;
 pub mod motion_rehearsal;
 #[cfg(feature = "physics-3d")]

@@ -356,3 +356,34 @@ A right-angle edge choice can therefore distinguish two geometrically
 coaxial slider mates with different locked orientations. This does not
 automatically move a body, create a joint, establish physical clearance,
 or promise associative edge naming through rebuilds.
+
+## Align and create a reviewed joint
+
+In Assembly Workbench choose body A/B, their existing reference frames,
+joint type and name. **Create joint at current pose** remains the existing
+no-movement action. In **Align before creating a joint**, explicitly choose
+one ungrounded root leaf occurrence and click **Preview alignment (no joint
+yet)**. The service creates the proposed joint only in a scratch document,
+reuses the existing mating correction geometry, and reports the world
+anchors, original/proposed component origin, rotation delta and connected
+joint residuals. The stationary body and all other components remain fixed.
+For example a moving component initially rotated 90 degrees about +Z with a
+10 mm local X anchor has world anchor (0,10,0) mm; aligning it to an identity
+fixed datum at world zero places the component origin at (-10,0,0) mm,
+not at world zero. A prismatic mate preserves its axial separation while
+aligning the full orientation.
+
+This first mode refuses nested moving components, descendants, grounded
+moving bodies, duplicate frame pairs, new limited joints, and any affected
+existing joint that would be outside geometric tolerance. Connected limited
+joints are withheld for a separate limit review; connected prismatic joints
+also require the full orientation check, not just axial collinearity. A
+proposed mate that passes cannot override a blocked existing connection.
+The scratch command batch must produce exactly the intended one-transform
+and one-joint document; implicit changes to CAD dependencies are refused.
+**Align and create joint (one undo)** recomputes the preview against the
+current session, revision, tolerance and source records and commits both
+commands as one history step. Discard, changed form selections, stale
+receipts or failed checks leave the live project unchanged. The old
+post-joint correction remains a distinct explicitly reviewed workflow.
+Neither operation verifies collision, swept access, load, or real hardware.
