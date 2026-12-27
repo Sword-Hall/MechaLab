@@ -32,6 +32,7 @@ pub mod kinematics;
 pub mod assembly_constraint_review;
 pub mod assembly_position;
 pub mod pre_joint_alignment;
+pub mod alignment_sweep;
 pub mod mechasim_replay;
 pub mod motion_rehearsal;
 #[cfg(feature = "physics-3d")]

@@ -97,7 +97,12 @@ autocomplete classifier.
    The CAD viewport shows that exact moving occurrence's proposed pose and
    before/after anchors as an explicitly labeled non-pickable ghost, with
    bounded wireframe/bounds/anchor-only fallback and blocked coloring.
-   Swept clearance of the moving solid remains a separate gate.
+   Continuous conservative clearance for the explicitly declared linear-origin
+   shortest-arc alignment now covers both translation and rotation with
+   interval bounds, stationary mate inclusion and no pass on missing geometry
+   or budget exhaustion. A clear review is required for the combined desktop
+   action. Exact surface contact, alternative paths and physical insertion
+   remain separate gates.
 4. **Physical fit + motion release gate:** one non-user-owned synthetic
    board/enclosure and articulated robot fixture exercises import, sketch
    edit, recompute, assembly, verified geometry, simulation, sensor

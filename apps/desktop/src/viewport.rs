@@ -3786,7 +3786,17 @@ fn draw_new_joint_alignment(
             }
         }
     }
-    // Component-origin displacement is not an actual swept path.
+    // Illustrate the same declared path using the center of the full local
+    // bounds. The polyline is for viewing only; interval checks do not sample it.
+    if let Some(mesh)=mesh {
+        let center=std::array::from_fn(|i|(mesh.local_bounds_min[i]+mesh.local_bounds_max[i])*0.5);
+        if let Ok(trace)=mecha_application::alignment_sweep::alignment_trace(preview,center) {
+            for segment in trace.windows(2){
+                line(project_point(segment[0]),project_point(segment[1]),Stroke::new(1.5,Color32::LIGHT_BLUE));
+            }
+        }
+    }
+    // Component-origin displacement alone does not describe rotating geometry.
     let old=project_point(preview.correction.original_component_transform.position_m);
     let new=project_point(pose.origin);
     line(old,new,Stroke::new(1.5,color));
@@ -3811,7 +3821,7 @@ fn draw_new_joint_alignment(
         }
     }
     painter.text(rect.left_top()+Vec2::new(12.,48.),Align2::LEFT_TOP,
-        format!("{} joint ghost · {mode} · gray = current · not a collision check",
+        format!("{} joint ghost · {mode} · blue = path trace · not a collision check",
             if preview.can_apply(){"Proposed"}else{"Blocked"}),
         FontId::proportional(11.),color);
 }
