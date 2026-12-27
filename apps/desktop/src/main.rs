@@ -4746,7 +4746,7 @@ impl MechaLabApp {
                                     }
                                 }
                                 for block in &p.blockers{ui.colored_label(Color32::LIGHT_RED,format!("{}: {}",block.name,block.reason));}
-                                ui.weak("Preview only. No joint or pose has changed. Apply commits both together; no swept path, contact or load check.");
+                                ui.weak("The viewport shows the proposed pose and anchors as an X-ray overlay. No joint or pose has changed. Apply commits both together; no swept path, contact or load check.");
                                 if ui.add_enabled(!alignment_locked && p.can_apply(),egui::Button::new("Align and create joint (one undo)")).clicked(){apply_new_joint_request=Some(p.clone());}
                                 if ui.button("Discard alignment preview").clicked(){discard_new_joint_preview=true;}
                             });
@@ -5659,6 +5659,22 @@ impl MechaLabApp {
                 }
             }
         });
+        // Check the complete form here as well: the viewport is drawn before the
+        // workbench, and must never display another session's or form's proposal.
+        let alignment_locked = self.busy || self.pending_reconciliation.is_some();
+        #[cfg(feature="truck-kernel")]
+        let alignment_locked = alignment_locked || self.pending_feature_recompute.is_some();
+        self.viewport_scratch.new_joint_alignment = self.pending_new_joint_alignment.as_ref()
+            .filter(|p| self.show_assembly_workbench && !self.show_sketch_workbench && !alignment_locked
+                && p.current(&self.session) && p.correction.tolerance == tolerance
+                && p.joint.name == self.assembly_joint_name.trim()
+                && p.joint.kind == self.assembly_joint_type
+                && Some(p.joint.body_a_id) == self.assembly_joint_body_a
+                && Some(p.joint.body_b_id) == self.assembly_joint_body_b
+                && Some(p.joint.frame_a_id) == self.assembly_joint_frame_a
+                && Some(p.joint.frame_b_id) == self.assembly_joint_frame_b
+                && Some(p.correction.moving_body_id) == self.new_joint_moving_body)
+            .cloned();
         self.viewport_scratch.assembly_constraint_marks.clear();
         if !self.show_sketch_workbench {
             self.viewport_scratch.assembly_constraint_marks.extend_from_slice(self.assembly_constraint_overlay.marks(&self.session,tolerance));
@@ -7265,7 +7281,20 @@ mod coworker_desktop_tests{
         };
         draw(&mut app);
         assert!(app.pending_new_joint_alignment.is_some());assert_eq!(app.session.document(),&doc);
-        app.assembly_joint_name="Changed".into();draw(&mut app);
+        let viewport=|app:&mut MechaLabApp|{
+            let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1200.,800.))),..Default::default()},|ui|{
+                egui::CentralPanel::default().show(ui,|ui|app.draw_viewport(ui));
+            });
+            out.textures_delta.clear();out
+        };
+        let output=viewport(&mut app);
+        assert!(app.viewport_scratch.new_joint_alignment.is_some());
+        assert!(output.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text().contains("anchors only"))));
+        app.show_sketch_workbench=true;viewport(&mut app);assert!(app.viewport_scratch.new_joint_alignment.is_none());
+        app.show_sketch_workbench=false;app.show_assembly_workbench=false;viewport(&mut app);assert!(app.viewport_scratch.new_joint_alignment.is_none());
+        app.show_assembly_workbench=true;app.assembly_frame_translation_tolerance_mm*=2.;viewport(&mut app);assert!(app.viewport_scratch.new_joint_alignment.is_none());
+        app.assembly_frame_translation_tolerance_mm*=0.5;viewport(&mut app);assert!(app.viewport_scratch.new_joint_alignment.is_some());
+        app.assembly_joint_name="Changed".into();viewport(&mut app);assert!(app.viewport_scratch.new_joint_alignment.is_none());draw(&mut app);
         assert!(app.pending_new_joint_alignment.is_none());assert_eq!(app.session.document(),&doc);
         app.assembly_joint_name=joint.name.clone();
         app.pending_new_joint_alignment=Some(preview.clone());app.apply_pre_joint_alignment(preview.clone());
@@ -7273,6 +7302,8 @@ mod coworker_desktop_tests{
         assert!((app.session.document().components[1].transform.position_m[0]+0.01).abs()<1e-9);
         assert!(app.pending_new_joint_alignment.is_none());
         app.session.undo(app.session.revision()).unwrap();assert_eq!(app.session.document(),&doc);
+        app.pending_new_joint_alignment=Some(preview.clone());
+        viewport(&mut app);assert!(app.viewport_scratch.new_joint_alignment.is_none());
         app.apply_pre_joint_alignment(preview);assert_eq!(app.session.document(),&doc);
     }
 

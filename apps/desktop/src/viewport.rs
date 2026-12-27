@@ -1109,6 +1109,8 @@ pub struct ViewportScratch {
     pub fit_warning_pair: Option<[Uuid;2]>,
     /// Reviewed body-origin labels supplied by the app for its current revision.
     pub(crate) assembly_constraint_marks: Vec<crate::assembly_constraint_overlay::Mark>,
+    /// Current reviewed new-joint ghost. Never part of render/pick targets.
+    pub(crate) new_joint_alignment: Option<mecha_application::pre_joint_alignment::NewJointAlignmentPreview>,
     /// Monotonic token used to reject late geometry-worker preview results.
     #[cfg(test)]
     transient_preview_generation: u64,
@@ -2449,6 +2451,9 @@ fn draw_internal(
         if !native_pick_active && !scratch.sketch_radial_menu_enabled {
             draw_assembly_origin_only(&painter,rect,camera,basis,&scratch.assembly_constraint_marks,
                 &scratch.world_transform_cache,*selected_component);
+            if let Some(preview)=&scratch.new_joint_alignment {
+                draw_new_joint_origin_only(&painter,rect,camera,basis,project,mesh_cache,preview);
+            }
         }
         draw_sketch_radial_menu(ui, scratch);
         draw_viewport_performance_overlay(&painter, rect, camera, gpu);
@@ -3024,6 +3029,12 @@ fn draw_internal(
                     let v=project_camera_point(world,basis);
                     project_screen(egui::pos2(v[0] as f32,v[1] as f32))
                 });
+            if let Some(preview)=&scratch.new_joint_alignment {
+                draw_new_joint_alignment(&painter,rect,project,mesh_cache,preview,|world|{
+                    let v=project_camera_point(world,basis);
+                    project_screen(egui::pos2(v[0] as f32,v[1] as f32))
+                });
+            }
         }
         draw_sketch_radial_menu(ui, scratch);
         draw_viewport_performance_overlay(&painter, rect, camera, gpu);
@@ -3545,6 +3556,12 @@ fn draw_internal(
                 let v=project_camera_point(world,basis);
                 project_screen(egui::pos2(v[0] as f32,v[1] as f32))
             });
+        if let Some(preview)=&scratch.new_joint_alignment {
+            draw_new_joint_alignment(&painter,rect,project,mesh_cache,preview,|world|{
+                let v=project_camera_point(world,basis);
+                project_screen(egui::pos2(v[0] as f32,v[1] as f32))
+            });
+        }
     }
 
     if let Some(pair)=scratch.fit_warning_pair {
@@ -3676,6 +3693,127 @@ fn draw_assembly_origin_only(
         egui::pos2(screen_center.x+(v[0]-center[0]) as f32*scale,
             screen_center.y-(v[1]-center[1]) as f32*scale)
     });
+}
+
+const JOINT_GHOST_READY: Color32 = Color32::from_rgb(64, 235, 213);
+const JOINT_GHOST_BLOCKED: Color32 = Color32::from_rgb(255, 105, 100);
+const JOINT_GHOST_MAX_TRIANGLES: usize = 256;
+
+/// Choose the exact moving occurrence, not every copy of its asset. The
+/// root-leaf restriction makes the proposed local transform its world pose.
+fn joint_ghost_geometry<'a>(
+    project: &ProjectDocument,
+    meshes: &'a HashMap<Uuid, ViewportMesh>,
+    preview: &mecha_application::pre_joint_alignment::NewJointAlignmentPreview,
+) -> Option<(ComponentWorldTransform, Option<&'a ViewportMesh>)> {
+    let c=&preview.correction;
+    let component=project.components.iter().find(|p|p.id==c.moving_component_id)?;
+    if component.parent_component_id.is_some()
+        || component.transform!=c.original_component_transform
+        || project.components.iter().any(|p|p.parent_component_id==Some(component.id)) {
+        return None;
+    }
+    let pose=local_component_world_transform(&c.proposed_component_transform)?;
+    let mesh=component.geometry_asset_id.and_then(|id|{
+        let digest=project.geometry_assets.iter().find(|a|a.id==id).map(|a|a.mesh_sha256.as_str())
+            .or_else(||project.generated_geometry_assets.iter().find(|a|a.id==id).map(|a|a.mesh_sha256.as_str()))?;
+        meshes.get(&id).filter(|m|m.source_sha256==digest)
+    });
+    Some((pose,mesh))
+}
+
+fn draw_new_joint_origin_only(
+    painter:&egui::Painter,rect:egui::Rect,camera:&ViewportCamera,basis:CameraBasis,
+    project:&ProjectDocument,meshes:&HashMap<Uuid,ViewportMesh>,
+    preview:&mecha_application::pre_joint_alignment::NewJointAlignmentPreview,
+) {
+    let mut points=preview.original_anchors_m.to_vec();
+    points.extend(preview.proposed_anchors_m);
+    points.push(preview.correction.original_component_transform.position_m);
+    points.push(preview.correction.proposed_component_transform.position_m);
+    let mut lo=[f64::INFINITY;2]; let mut hi=[f64::NEG_INFINITY;2];
+    for p in points {
+        let v=project_camera_point(p,basis);
+        for i in 0..2 {lo[i]=lo[i].min(v[i]);hi[i]=hi[i].max(v[i]);}
+    }
+    if !lo.iter().chain(&hi).all(|v|v.is_finite()){return;}
+    let center=[(lo[0]+hi[0])*0.5,(lo[1]+hi[1])*0.5];
+    let scale=rect.width().min(rect.height())*0.65/(hi[0]-lo[0]).max(hi[1]-lo[1]).max(0.01) as f32*camera.zoom as f32;
+    let screen=rect.center()+Vec2::new(camera.pan[0],camera.pan[1]);
+    draw_new_joint_alignment(painter,rect,project,meshes,preview,|p|{
+        let v=project_camera_point(p,basis);
+        egui::pos2(screen.x+(v[0]-center[0]) as f32*scale,screen.y-(v[1]-center[1]) as f32*scale)
+    });
+}
+
+/// Draw only a non-pickable X-ray pose illustration, with bounded work.
+/// Dense/LOD assets use their complete oriented local bounds, not a partial
+/// mesh which could be mistaken for exact clearance evidence.
+fn draw_new_joint_alignment(
+    painter:&egui::Painter,rect:egui::Rect,project:&ProjectDocument,
+    meshes:&HashMap<Uuid,ViewportMesh>,
+    preview:&mecha_application::pre_joint_alignment::NewJointAlignmentPreview,
+    project_point:impl Fn([f64;3])->egui::Pos2,
+) {
+    let Some((pose,mesh))=joint_ghost_geometry(project,meshes,preview) else{return;};
+    let painter=painter.with_clip_rect(rect);
+    let color=if preview.can_apply(){JOINT_GHOST_READY}else{JOINT_GHOST_BLOCKED};
+    let finite=|p:egui::Pos2|p.x.is_finite()&&p.y.is_finite();
+    let line=|a,b,stroke:Stroke|{
+        if finite(a)&&finite(b){painter.line_segment([a,b],stroke);}
+    };
+    let mut mode="anchors only (mesh unavailable)";
+    if let Some(mesh)=mesh {
+        if mesh.triangles.len() <= JOINT_GHOST_MAX_TRIANGLES && !mesh.triangles.is_empty()
+            && mesh.triangles.len()==mesh.source_triangle_count && mesh.display_lod_stride==1 {
+            mode="mesh wireframe";
+            for tri in &mesh.triangles {
+                if let Some(world)=pose.transform_triangle(tri.points) {
+                    let p=world.map(&project_point);
+                    for i in 0..3 {line(p[i],p[(i+1)%3],Stroke::new(1.,color));}
+                }
+            }
+        } else {
+            mode="oriented mesh bounds";
+            let p:Option<Vec<_>>=(0..8).map(|i|{
+                let local=std::array::from_fn(|axis|if i&(1<<axis)==0{mesh.local_bounds_min[axis]}else{mesh.local_bounds_max[axis]});
+                pose.transform_point(local).map(&project_point)
+            }).collect();
+            if let Some(p)=p {
+                for i in 0..8 { for bit in [1,2,4] {
+                    if i&bit==0 {line(p[i],p[i|bit],Stroke::new(1.4,color));}
+                }}
+            }
+        }
+    }
+    // Component-origin displacement is not an actual swept path.
+    let old=project_point(preview.correction.original_component_transform.position_m);
+    let new=project_point(pose.origin);
+    line(old,new,Stroke::new(1.5,color));
+    if finite(old){painter.circle_stroke(old,3.,Stroke::new(1.,Color32::GRAY));}
+    if finite(new){painter.circle_filled(new,3.,color);}
+    let before=preview.original_anchors_m.map(&project_point);
+    let after=preview.proposed_anchors_m.map(&project_point);
+    line(before[0],before[1],Stroke::new(1.,Color32::GRAY));
+    line(after[0],after[1],Stroke::new(2.,color));
+    for i in 0..2 {
+        line(before[i],after[i],Stroke::new(1.,color));
+        if finite(before[i]){
+            painter.circle_stroke(before[i],5.,Stroke::new(1.5,Color32::LIGHT_GRAY));
+        }
+        if finite(after[i]){
+            // Distinct circle/square remain legible even when anchors coincide.
+            if i==0 {painter.circle_stroke(after[i],8.,Stroke::new(2.,color));}
+            else {painter.rect_stroke(egui::Rect::from_center_size(after[i],Vec2::splat(10.)),
+                egui::CornerRadius::ZERO,Stroke::new(2.,color),egui::StrokeKind::Inside);}
+            painter.text(after[i]+Vec2::new(10.,if i==0{-13.}else{13.}),Align2::LEFT_CENTER,
+                if i==0{"A proposed"}else{"B proposed"},FontId::proportional(11.),color);
+        }
+    }
+    painter.text(rect.left_top()+Vec2::new(12.,48.),Align2::LEFT_TOP,
+        format!("{} joint ghost · {mode} · gray = current · not a collision check",
+            if preview.can_apply(){"Proposed"}else{"Blocked"}),
+        FontId::proportional(11.),color);
 }
 
 /// Collision-free *label layout*, not a mechanical collision check. The dot
@@ -5469,6 +5607,98 @@ mod tests {
             assert_eq!(selected,Some(expected[1].0));
             assert_eq!(s.document(),&p);
         }
+    }
+
+    #[test]
+    fn new_joint_ghost_draws_only_moving_copy_and_proposed_anchors() {
+        use mecha_application::{DocumentSession,pre_joint_alignment::preview_new_joint_alignment};
+        use mecha_domain::{AssemblyBody,AssemblyJoint,Component,JointType,ReferenceFrame};
+        use mecha_kinematics::MatingFrameTolerance;
+        let mut doc=ProjectDocument::new("Ghost");
+        let asset=GeometryAsset{
+            id:Uuid::new_v4(),name:"Triangle".into(),source_file_name:"triangle.obj".into(),
+            source_format:mecha_domain::GeometryFormat::Obj,source_sha256:"a".repeat(64),
+            source_byte_length:1,mesh_sha256:"b".repeat(64),mesh_byte_length:72,
+            brep_sha256:None,brep_byte_length:None,brep_kernel_id:None,brep_format:None,brep_kernel_version:None,
+            vertex_count:3,index_count:3,source_unit:mecha_domain::LengthUnit::Meter,
+            source_up_axis:mecha_domain::UpAxis::Z,importer:"test".into(),importer_version:"1".into(),
+            warnings:vec![],face_appearances:vec![],cylindrical_features:vec![],
+        };
+        let points=[[0.,0.,0.],[0.005,0.,0.],[0.,0.003,0.]];
+        let triangles=vec![ViewportTriangle{points,base_color:Color32::GRAY}];
+        let bvh=TriangleBvh::build(&triangles);
+        let mut cache=HashMap::from([(asset.id,ViewportMesh{source_sha256:asset.mesh_sha256.clone(),
+            face_appearance_sha256:String::new(),triangles,bvh,source_triangle_count:1,
+            display_lod_stride:1,local_bounds_min:[0.,0.,0.],local_bounds_max:[0.005,0.003,0.]})]);
+        let mut fixed=Component::placeholder("Fixed");let mut moving=Component::placeholder("Moving");
+        for c in [&mut fixed,&mut moving] {
+            c.kind=mecha_domain::ComponentKind::Part;c.geometry_asset_id=Some(asset.id);
+        }
+        moving.transform.rotation_xyzw=[0.,0.,std::f64::consts::FRAC_1_SQRT_2,std::f64::consts::FRAC_1_SQRT_2];
+        let a=AssemblyBody::new("A",fixed.id,true);let b=AssemblyBody::new("B",moving.id,false);
+        let fa=ReferenceFrame::new("A",a.id,Transform::identity());
+        let fb=ReferenceFrame::new("B",b.id,Transform{position_m:[0.01,0.,0.],..Transform::identity()});
+        let joint=AssemblyJoint::new("Mate",JointType::Fixed,a.id,b.id,fa.id,fb.id);
+        let id=moving.id;let fixed_id=fixed.id;let asset_id=asset.id;
+        doc.geometry_assets.push(asset);
+        doc.components.extend([fixed,moving]);doc.bodies.extend([a,b]);doc.reference_frames.extend([fa,fb]);
+        let s=DocumentSession::new_clean(doc.clone()).unwrap();
+        let preview=preview_new_joint_alignment(&s,joint.clone(),joint.body_b_id,MatingFrameTolerance::new(1e-7,1e-6)).unwrap();
+        assert!(preview.can_apply());
+        assert_eq!(preview.correction.moving_component_id,id);
+        let (pose,mesh)=joint_ghost_geometry(&doc,&cache,&preview).unwrap();
+        assert_eq!(mesh.unwrap().source_triangle_count,1);
+        assert!((pose.origin[0]+0.01).abs()<1e-9);
+        let world=pose.transform_triangle(points).unwrap();
+        assert!((world[1][0]+0.005).abs()<1e-8);
+        assert!((world[2][1]-0.003).abs()<1e-8);
+        assert!(preview.proposed_anchors_m.iter().flatten().all(|v|v.abs()<1e-9));
+        let rect=egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1000.,700.));
+        let project_point=|p:[f64;3]|egui::pos2(500.+p[0] as f32*10000.,350.-p[1] as f32*10000.);
+        let ctx=egui::Context::default();
+        let draw=|p:&mecha_application::pre_joint_alignment::NewJointAlignmentPreview,cache:&HashMap<Uuid,ViewportMesh>|{
+            let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(rect),..Default::default()},|ui|{
+                egui::CentralPanel::default().show(ui,|ui|{
+                    draw_new_joint_alignment(ui.painter(),rect,&doc,cache,p,project_point);
+                });
+            });
+            out.textures_delta.clear();
+            out.shapes
+        };
+        let painted=draw(&preview,&cache);
+        let lines=painted.iter().filter_map(|s|match &s.shape{
+            egui::Shape::LineSegment{points,stroke} if stroke.color==JOINT_GHOST_READY=>Some(*points),
+            _=>None,
+        }).collect::<Vec<_>>();
+        assert!(lines.contains(&[project_point(world[0]),project_point(world[1])]));
+        assert!(lines.contains(&[project_point(world[1]),project_point(world[2])]));
+        assert!(!lines.contains(&[project_point([0.,0.,0.]),project_point([0.005,0.,0.])]));
+        assert!(painted.iter().any(|s|matches!(&s.shape,egui::Shape::Circle(c) if c.radius==8. && c.center.distance(project_point([0.,0.,0.]))<0.01)));
+        // The same drawer is used on the normal CPU viewport; ghost lines do
+        // not change picking selection or either occurrence's authored pose.
+        let mut scratch=ViewportScratch::default();scratch.new_joint_alignment=Some(preview.clone());
+        let mut camera=ViewportCamera::default();camera.set_preset(CameraPreset::Top);
+        let mut selected=Some(fixed_id);
+        let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(rect),..Default::default()},|ui|{
+            egui::CentralPanel::default().show(ui,|ui|draw_with_scratch(ui,&doc,&cache,&mut camera,&mut selected,&mut scratch));
+        });
+        out.textures_delta.clear();
+        assert!(out.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::LineSegment{stroke,..} if stroke.color==JOINT_GHOST_READY)));
+        assert_eq!(selected,Some(fixed_id));assert_eq!(s.document(),&doc);
+        assert_eq!(scratch.world_transform_cache.get(&id).unwrap().origin,[0.,0.,0.]);
+        // LOD fallback uses 12 oriented box edges, not the incomplete triangles.
+        cache.get_mut(&asset_id).unwrap().display_lod_stride=2;
+        let dense=draw(&preview,&cache);
+        assert!(dense.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text().contains("oriented mesh bounds"))));
+        // A blocked preview stays visible but its proposed marks are red.
+        let mut blocked=preview.clone();
+        blocked.blockers.push(mecha_application::pre_joint_alignment::AlignmentBlocker{joint_id:Uuid::new_v4(),name:"Neighbor".into(),reason:"Blocked in test".into()});
+        let out=draw(&blocked,&cache);
+        assert!(out.iter().any(|s|matches!(&s.shape,egui::Shape::LineSegment{stroke,..} if stroke.color==JOINT_GHOST_BLOCKED)));
+        cache.get_mut(&asset_id).unwrap().source_sha256="c".repeat(64);
+        assert!(joint_ghost_geometry(&doc,&cache,&preview).unwrap().1.is_none());
+        let missing=draw(&preview,&cache);
+        assert!(missing.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text().contains("anchors only"))));
     }
 
     #[test]

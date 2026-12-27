@@ -94,6 +94,10 @@ autocomplete classifier.
    assemblies, and contact. A reviewed pre-joint alignment of one independent
    moving root leaf now previews and commits both the transform and joint
    atomically, refusing incompatible connected mates and implicit CAD edits.
+   The CAD viewport shows that exact moving occurrence's proposed pose and
+   before/after anchors as an explicitly labeled non-pickable ghost, with
+   bounded wireframe/bounds/anchor-only fallback and blocked coloring.
+   Swept clearance of the moving solid remains a separate gate.
 4. **Physical fit + motion release gate:** one non-user-owned synthetic
    board/enclosure and articulated robot fixture exercises import, sketch
    edit, recompute, assembly, verified geometry, simulation, sensor

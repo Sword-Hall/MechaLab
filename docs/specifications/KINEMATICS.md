@@ -367,6 +367,16 @@ yet)**. The service creates the proposed joint only in a scratch document,
 reuses the existing mating correction geometry, and reports the world
 anchors, original/proposed component origin, rotation delta and connected
 joint residuals. The stationary body and all other components remain fixed.
+The CAD viewport also displays an X-ray ghost of the exact moving
+occurrence in its proposed pose, with the original and proposed mating
+anchors. Teal means geometrically applicable; red means blocked by the
+review, not a collision. A small complete mesh is drawn as wireframe;
+dense or decimated meshes use oriented local mesh bounds, and missing or
+stale mesh data shows anchors only. The displacement line is not a swept
+path. Ghosts never enter render/picking targets or alter the document;
+they are hidden during sketch/native picking, busy work, closed Assembly
+Workbench, and stale form/session/revision/tolerance. The viewport
+illustration uses the same projection on CPU and GPU.
 For example a moving component initially rotated 90 degrees about +Z with a
 10 mm local X anchor has world anchor (0,10,0) mm; aligning it to an identity
 fixed datum at world zero places the component origin at (-10,0,0) mm,
